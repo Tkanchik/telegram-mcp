@@ -33,48 +33,48 @@
 
 Files: `config.py`, `errors.py`, `models.py`, tests.
 Interface: `load_config(Path) -> Config`; `Profile.require(chat_id, action)`; structured `TelegramError`.
-- [ ] RED: reject duplicate profiles, unknown keys, unsafe state directory and unallowed writes; preserve large IDs as strings.
-- [ ] GREEN: implement strict configuration, environment variable references and normalized result models.
-- [ ] Verify targeted tests and commit.
+- [x] RED: reject duplicate profiles, unknown keys, unsafe state directory and unallowed writes; preserve large IDs as strings.
+- [x] GREEN: implement strict configuration, environment variable references and normalized result models.
+- [x] Verify targeted tests and commit.
 
 ### Task 2: TDLib transport and interactive authorization
 
 Files: `tdjson.py`, `auth.py`, transport tests.
 Interface: async `request(dict) -> dict`, `start()`, `close()`, update callback; terminal-only `login`.
-- [ ] RED: correlate @extra replies, handle timeout/error, route updates in order and close pending requests.
-- [ ] GREEN: ctypes receiver loop, independent client per profile, error translation, TDLib login state machine.
-- [ ] Verify tests and a real stdio/native-library diagnostic where dependencies permit; commit.
+- [x] RED: correlate @extra replies, handle timeout/error, route updates in order and close pending requests.
+- [x] GREEN: ctypes receiver loop, independent client per profile, error translation, TDLib login state machine.
+- [x] Verify tests and a real stdio/native-library diagnostic where dependencies permit; commit.
 
 ### Task 3: Telegram adapters
 
 Files: `adapters/tdlib.py`, `adapters/bot.py`, adapter tests.
 Interface: `status`, `chats`, `chat`, `messages`, `search`, `message`, `send_text`, `edit`, `delete`, `poll_updates`, `close`.
-- [ ] RED: Telegram request schema fixtures, normalization, pagination and Bot API errors; no bot historical-search claims.
-- [ ] GREEN: implement requests using checked official schemas, include final-send update handling for TDLib.
-- [ ] Verify controlled HTTP and TDLib responses; commit.
+- [x] RED: Telegram request schema fixtures, normalization, pagination and Bot API errors; no bot historical-search claims.
+- [x] GREEN: implement requests using checked official schemas, include final-send update handling for TDLib.
+- [x] Verify controlled HTTP and TDLib responses; commit.
 
 ### Task 4: Persistent previews and service
 
 Files: `store.py`, `service.py`, service tests.
 Interface: `Service` exposes profile-scoped read/write workflows; store reserves sends atomically.
-- [ ] RED: denied global search, expired previews, changed policies, concurrent commit, changed payload/key, uncertain outcome and restart recovery.
-- [ ] GREEN: SQLite transactions, allowlist filtering, short-lived previews, read/write wrappers and event pagination.
-- [ ] Verify tests with real temporary SQLite and fake external adapters; commit.
+- [x] RED: denied global search, expired previews, changed policies, concurrent commit, changed payload/key, uncertain outcome and restart recovery.
+- [x] GREEN: SQLite transactions, allowlist filtering, short-lived previews, read/write wrappers and event pagination.
+- [x] Verify tests with real temporary SQLite and fake external adapters; commit.
 
 ### Task 5: MCP and CLI
 
 Files: `server.py`, `cli.py`, MCP integration tests.
 Interface: `build_server(Service) -> MCPServer`; `telegram-mcp serve/login/doctor`.
-- [ ] RED: real MCP client lists/calls tools, resources and prompts; invalid inputs cause protocol errors, secrets stay absent.
-- [ ] GREEN: register typed tools, resources, prompts and terminal CLI; configure lazy adapter startup.
-- [ ] Verify in-memory MCP and actual stdio subprocess initialization/call/shutdown; commit.
+- [x] RED: real MCP client lists/calls tools, resources and prompts; invalid inputs cause protocol errors, secrets stay absent.
+- [x] GREEN: register typed tools, resources, prompts and terminal CLI; configure lazy adapter startup.
+- [x] Verify in-memory MCP and actual stdio subprocess initialization/call/shutdown; commit.
 
 ### Task 6: Packaging and review
 
 Files: README, example config, build/install helpers, progress record.
-- [ ] Document implemented capability matrix, login, TDLib setup, Codex config and unimplemented design features.
-- [ ] Run full tests, lint, package build and installed entry point; capture exact results.
-- [ ] Dispatch one fresh final reviewer per executing-plans; fix important findings with regression tests.
+- [x] Document implemented capability matrix, login, TDLib setup, Codex config and unimplemented design features.
+- [x] Run full tests, lint, package build and installed entry point; capture exact results.
+- [x] Dispatch one fresh final reviewer per executing-plans; fix important findings with regression tests.
 
 ## Scope ruling
 
