@@ -2,6 +2,7 @@ import asyncio
 import ctypes
 import ctypes.util
 import json
+import threading
 from collections.abc import Callable
 from uuid import uuid4
 
@@ -56,7 +57,8 @@ class TDClient:
         self._receiver: asyncio.Task | None = None
         self._closed = False
         self._destroyed = False
-        self._close_lock = asyncio.Lock()
+        self._closing_task: asyncio.Task | None = None
+        self._native_lock = threading.Lock()
         self.authorization_state = {"@type": "authorizationStateUnknown"}
 
     @property
@@ -88,7 +90,7 @@ class TDClient:
     async def _receive_loop(self) -> None:
         try:
             while not self._closed:
-                raw = await asyncio.to_thread(self.native.receive, 0.1)
+                raw = await asyncio.to_thread(self._receive_native)
                 if not raw:
                     continue
                 event = json.loads(raw)
@@ -112,12 +114,25 @@ class TDClient:
                 future.set_exception(TelegramError("CLOSED", message))
 
     async def close(self) -> None:
-        async with self._close_lock:
-            if self._destroyed:
-                return
+        if self._closing_task is None:
             self._closed = True
-            self._fail_pending("The Telegram client has closed.")
-            if self._receiver:
-                await self._receiver
+            self._closing_task = asyncio.create_task(self._shutdown())
+        await asyncio.shield(self._closing_task)
+
+    def _receive_native(self):
+        with self._native_lock:
+            return self.native.receive(0.1)
+
+    def _destroy_native(self):
+        with self._native_lock:
             self.native.destroy()
-            self._destroyed = True
+
+    async def _shutdown(self) -> None:
+        self._fail_pending("The Telegram client has closed.")
+        if self._receiver:
+            try:
+                await asyncio.shield(self._receiver)
+            except asyncio.CancelledError:
+                pass
+        await asyncio.to_thread(self._destroy_native)
+        self._destroyed = True

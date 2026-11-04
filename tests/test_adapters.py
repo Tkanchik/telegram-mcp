@@ -72,6 +72,32 @@ async def test_tdlib_unauthed_never_prompts_in_mcp(tmp_path):
         await adapter.chat("1")
 
 
+async def test_history_refills_anchor_only_page_before_continuing(tmp_path):
+    class Loading(TD):
+        def __init__(self):
+            super().__init__({})
+            self.pages = iter([[message(42)], [message(42)], [message(42), message(41)]])
+        async def request(self, query):
+            if query["@type"] == "getAuthorizationState":
+                return {"@type": "authorizationStateReady"}
+            return {"messages": next(self.pages)}
+    from telegram_mcp.adapters.common import encode_cursor
+    adapter = TDAdapter(Config(state_dir=tmp_path), Profile(id="p", mode="user"), Loading())
+    page = await adapter.messages("-1001", 10, encode_cursor(["p", "history", "-1001"], 42))
+    assert [m["message_id"] for m in page.items] == ["41"]
+
+
+async def test_history_does_not_claim_exhaustion_on_ambiguous_empty_page(tmp_path):
+    from telegram_mcp.adapters.common import encode_cursor
+    td = TD({"getChatHistory": {"messages": [message(42)]}})
+    adapter = TDAdapter(Config(state_dir=tmp_path), Profile(id="p", mode="user"), td)
+    cursor = encode_cursor(["p", "history", "-1001"], 42)
+    page = await adapter.messages("-1001", 10, cursor)
+    assert page.incomplete is True
+    assert page.next_cursor == cursor
+    assert page.warnings
+
+
 async def test_bot_reply_uses_reply_parameters_and_normalizes(monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-token")
     requests = []

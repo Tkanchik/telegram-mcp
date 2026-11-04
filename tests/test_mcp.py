@@ -43,6 +43,42 @@ async def test_mcp_validates_inputs_without_adapter_start(tmp_path, params):
         assert not service.adapters
 
 
+async def test_mcp_validation_error_does_not_echo_invalid_arguments(tmp_path):
+    service = Service(Config(state_dir=tmp_path, profiles=[Profile(id="p", mode="user")]))
+    async with Client(build_server(service)) as client:
+        result = await client.call_tool("telegram_messages_list", {"params": {
+            "profile_id": "p", "chat_id": "1", "unknown": "synthetic-secret-to-hide"}})
+        assert result.is_error
+        assert "synthetic-secret-to-hide" not in str(result)
+
+
+async def test_mcp_preview_commit_round_trip_does_not_duplicate(tmp_path):
+    from telegram_mcp.models import Chat, Message
+    class Adapter:
+        def __init__(self):
+            self.sends = 0
+        async def chat(self, chat_id):
+            return Chat(profile_id="p", mode="user", chat_id=chat_id, title="Synthetic", type="private")
+        async def send_text(self, chat_id, text, reply_to):
+            self.sends += 1
+            return Message(profile_id="p", mode="user", chat_id=chat_id, message_id="42", text=text, delivery="sent")
+        async def close(self):
+            pass
+    adapter = Adapter()
+    service = Service(Config(state_dir=tmp_path, profiles=[Profile(id="p", mode="user", send_chats=["1"])]),
+                      adapters={"p": adapter})
+    async with Client(build_server(service)) as client:
+        preview = await client.call_tool("telegram_send_preview", {"params": {
+            "profile_id": "p", "chat_id": "1", "text": "synthetic message"}})
+        assert not preview.is_error
+        params = {"params": {"preview_id": preview.structured_content["preview_id"], "idempotency_key": "wire-key"}}
+        first = await client.call_tool("telegram_send_commit", params)
+        second = await client.call_tool("telegram_send_commit", params)
+        assert first.structured_content == second.structured_content
+        assert first.structured_content["message_id"] == "42"
+        assert adapter.sends == 1
+
+
 @pytest.mark.parametrize("mode", ["auto", "legacy"])
 async def test_actual_stdio_subprocess_supports_modern_and_legacy_clients(tmp_path, mode):
     config = tmp_path / "config.toml"

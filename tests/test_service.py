@@ -1,5 +1,6 @@
 import asyncio
 
+import anyio
 import pytest
 
 from telegram_mcp.config import Config, Profile
@@ -148,3 +149,62 @@ def test_store_prevents_two_process_owners(tmp_path):
     with pytest.raises(TelegramError, match="STATE_BUSY"):
         Store(tmp_path)
     store.close()
+
+
+async def test_cancelled_service_close_keeps_lock_until_adapter_finishes(tmp_path):
+    released = asyncio.Event()
+    class Closing(Adapter):
+        async def close(self):
+            await released.wait()
+    svc = Service(Config(state_dir=tmp_path), adapters={"p": Closing()})
+    closing = asyncio.create_task(svc.close())
+    await asyncio.sleep(0)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    with pytest.raises(TelegramError, match="STATE_BUSY"):
+        Store(tmp_path)
+    released.set()
+    await svc.close()
+    store = Store(tmp_path)
+    store.close()
+
+
+async def test_confirmed_bot_edits_and_deletes_reconcile_index(tmp_path):
+    class Bot(Adapter):
+        async def chat(self, chat_id):
+            return Chat(profile_id="p", mode="bot", chat_id=chat_id, title="Test", type="private")
+        async def edit(self, chat_id, message_id, text):
+            return Message(profile_id="p", mode="bot", chat_id=chat_id, message_id=message_id, text=text)
+        async def delete(self, chat_id, message_id):
+            return {"profile_id": "p", "mode": "bot", "chat_id": chat_id, "message_id": message_id, "deleted": True}
+    svc = Service(Config(state_dir=tmp_path, profiles=[Profile(id="p", mode="bot",
+                  read_chats=["1"], manage_chats=["1"])]), adapters={"p": Bot()})
+    try:
+        svc.on_message(Message(profile_id="p", mode="bot", chat_id="1", message_id="42", text="original"))
+        edit = await svc.preview("p", "1", "edit", "updated", "42")
+        await svc.commit(edit["preview_id"], "edit-key")
+        assert (await svc.message("p", "1", "42"))["text"] == "updated"
+        delete = await svc.preview("p", "1", "delete", None, "42")
+        await svc.commit(delete["preview_id"], "delete-key")
+        with pytest.raises(TelegramError, match="NOT_FOUND"):
+            await svc.message("p", "1", "42")
+        assert (await svc.search("p", "updated", None, 10, None)).items == []
+        assert svc.store.events("p", 0, 10)[0]["message"]["text"] == "original"
+    finally:
+        await svc.close()
+
+
+async def test_service_cleanup_completes_inside_cancelled_anyio_scope(tmp_path):
+    closed = []
+    class Closing(Adapter):
+        async def close(self):
+            await asyncio.sleep(0.01)
+            closed.append(True)
+    svc = Service(Config(state_dir=tmp_path), adapters={"p": Closing()})
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        await svc.close()
+    assert closed == [True]
+    replacement = Store(tmp_path)
+    replacement.close()

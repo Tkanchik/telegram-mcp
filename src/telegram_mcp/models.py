@@ -34,3 +34,4 @@ class Page(BaseModel):
     items: list[dict]
     next_cursor: str | None = None
     warnings: list[str] = Field(default_factory=list)
+    incomplete: bool = False

@@ -1,4 +1,7 @@
+import asyncio
 import json
+
+import anyio
 
 from .adapters.bot import BotAdapter
 from .adapters.common import decode_cursor, encode_cursor
@@ -16,6 +19,7 @@ class Service:
         self.adapters = adapters if adapters is not None else {}
         self.store = Store(config.state_dir)
         self.store.prune()
+        self._closing_task: asyncio.Task | None = None
 
     def profile(self, profile_id: str):
         if profile_id not in self.profiles:
@@ -142,6 +146,9 @@ class Service:
             result = (await adapter.edit(payload["chat_id"], payload["message_id"], payload["text"])).model_dump()
         else:
             result = await adapter.delete(payload["chat_id"], payload["message_id"])
+        if profile.mode == "bot" and payload["operation"] in {"edit", "delete"}:
+            self.store.reconcile(profile.id, payload["chat_id"], payload["message_id"],
+                                 result if payload["operation"] == "edit" else None)
         receipt = {k: result[k] for k in ["profile_id", "mode", "chat_id", "message_id", "delivery", "deleted"]
                    if k in result}
         receipt["operation"] = payload["operation"]
@@ -184,8 +191,13 @@ class Service:
                 "warnings": ["Events cover this server's received updates within the retention window; keep the returned cursor."]}
 
     async def close(self) -> None:
-        try:
-            for adapter in self.adapters.values():
-                await adapter.close()
-        finally:
-            self.store.close()
+        if self._closing_task is None:
+            self._closing_task = asyncio.create_task(self._shutdown())
+        with anyio.CancelScope(shield=True):
+            await asyncio.shield(self._closing_task)
+
+    async def _shutdown(self) -> None:
+        results = await asyncio.gather(*(a.close() for a in self.adapters.values()), return_exceptions=True)
+        if any(isinstance(result, BaseException) for result in results):
+            raise TelegramError("CLOSE_FAILED", "Telegram cleanup failed; stop this process before reusing its state.")
+        self.store.close()

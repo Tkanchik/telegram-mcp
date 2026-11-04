@@ -106,11 +106,20 @@ class TDAdapter:
     async def messages(self, chat_id: str, limit: int, cursor: str | None) -> Page:
         scope = [self.profile.id, "history", chat_id]
         start = int(decode_cursor(cursor, scope, 0))
-        raw = await self.request({"@type": "getChatHistory", "chat_id": int(chat_id),
-            "from_message_id": start, "offset": 0, "limit": limit + 1, "only_local": False})
-        messages = [m for m in raw.get("messages", []) if m["id"] != start][:limit]
+        messages = []
+        for attempt in range(3):
+            raw = await self.request({"@type": "getChatHistory", "chat_id": int(chat_id),
+                "from_message_id": start, "offset": 0, "limit": limit + 1, "only_local": False})
+            messages = [m for m in raw.get("messages", []) if m["id"] != start][:limit]
+            if messages:
+                break
+            if attempt < 2:
+                await asyncio.sleep(0.05 * (attempt + 1))
+        if not messages:
+            return Page(items=[], next_cursor=encode_cursor(scope, start), incomplete=True,
+                warnings=["No older messages returned. History may be exhausted or still loading; stop automatic pagination and retry this cursor later."])
         return Page(items=[self.normalize(m).model_dump() for m in messages],
-                    next_cursor=encode_cursor(scope, messages[-1]["id"]) if messages else None)
+                    next_cursor=encode_cursor(scope, messages[-1]["id"]))
 
     async def search(self, query: str, chat_id: str | None, limit: int, cursor: str | None) -> Page:
         scope = [self.profile.id, "search", chat_id, query]

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import queue
+import threading
 
 import pytest
 
@@ -94,3 +95,32 @@ async def test_close_is_idempotent():
     client = TDClient(native=native)
     await client.close()
     await client.close()
+
+
+async def test_cancelled_close_finishes_receive_then_destroys_once():
+    class Blocking(Native):
+        def __init__(self):
+            super().__init__()
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.destroy_count = 0
+        def receive(self, timeout):
+            self.entered.set()
+            self.release.wait(2)
+        def destroy(self):
+            assert self.release.is_set()
+            self.destroy_count += 1
+            super().destroy()
+    native = Blocking()
+    client = TDClient(native=native)
+    await client.start()
+    await asyncio.to_thread(native.entered.wait, 1)
+    closing = asyncio.create_task(client.close())
+    await asyncio.sleep(0)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    assert not native.destroyed
+    native.release.set()
+    await client.close()
+    assert native.destroy_count == 1

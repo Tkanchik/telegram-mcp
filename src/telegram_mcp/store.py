@@ -104,6 +104,15 @@ class Store:
         self.db.execute("UPDATE operations SET status='complete', receipt=? WHERE key=?",
                         (json.dumps(receipt), key))
 
+    def reconcile(self, profile_id: str, chat_id: str, message_id: str,
+                  replacement: dict | None) -> None:
+        if replacement is None:
+            self.db.execute("DELETE FROM messages WHERE profile_id=? AND chat_id=? AND message_id=?",
+                            (profile_id, chat_id, message_id))
+        else:
+            self.db.execute("UPDATE messages SET text=?,body=? WHERE profile_id=? AND chat_id=? AND message_id=?",
+                (replacement["text"], json.dumps(replacement), profile_id, chat_id, message_id))
+
     def put_chat(self, chat: Chat) -> None:
         self.db.execute("INSERT OR REPLACE INTO chats VALUES (?,?,?)",
                         (chat.profile_id, chat.chat_id, chat.model_dump_json()))

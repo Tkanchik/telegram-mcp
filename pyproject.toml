@@ -7,7 +7,7 @@ name = "telegram-local-mcp"
 version = "0.1.0"
 description = "Local Telegram MCP server with TDLib and Bot API profiles"
 requires-python = ">=3.11"
-dependencies = ["mcp==2.3.0", "httpx>=0.28,<1"]
+dependencies = ["mcp==2.3.0", "httpx>=0.28,<1", "anyio>=4.10,<5"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10", "pytest-asyncio>=1,<2", "ruff>=0.14,<1"]
