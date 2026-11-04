@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from pathlib import Path
 
 import anyio
@@ -39,6 +40,7 @@ class Service:
         return {"profiles": [{"profile_id": p.id, "mode": p.mode,
             "read_chats": p.read_chats, "send_chats": p.send_chats, "manage_chats": p.manage_chats,
             "download_chats": p.download_chats,
+            "mark_read_chats": p.mark_read_chats,
             "connection": "started" if p.id in self.adapters else "not_started"}
             for p in self.profiles.values()]}
 
@@ -47,7 +49,8 @@ class Service:
         status = await self.adapter(profile_id).status()
         return {"profile_id": profile_id, "mode": profile.mode, "authorized": status["authorized"],
                 "read_chats": profile.read_chats, "send_chats": profile.send_chats,
-                "manage_chats": profile.manage_chats, "download_chats": profile.download_chats}
+                "manage_chats": profile.manage_chats, "download_chats": profile.download_chats,
+                "mark_read_chats": profile.mark_read_chats}
 
     async def attachment_info(self, profile_id: str, chat_id: str, message_id: str,
                               attachment_index: int = 0) -> dict:
@@ -162,17 +165,29 @@ class Service:
             return self.store.indexed_message(profile_id, chat_id, message_id)
         return (await self.adapter(profile_id).message(chat_id, message_id)).model_dump()
 
+    def _require_operation(self, profile, chat_id: str, operation: str) -> None:
+        action = {"send": "send", "edit": "manage", "delete": "manage",
+                  "mark_read": "mark_read"}.get(operation)
+        if action is None:
+            raise TelegramError("INVALID_INPUT", "Operation must be send, edit, delete or mark_read.")
+        profile.require(chat_id, action)
+        if operation == "mark_read":
+            profile.require(chat_id, "read")
+            if profile.mode != "user":
+                raise TelegramError("UNSUPPORTED_BY_MODE", "Marking messages read requires a personal TDLib profile.")
+
     async def preview(self, profile_id: str, chat_id: str, operation: str,
                       text: str | None, message_id: str | None) -> dict:
-        if operation not in {"send", "edit", "delete"}:
-            raise TelegramError("INVALID_INPUT", "Operation must be send, edit or delete.")
-        action = "send" if operation == "send" else "manage"
         profile = self.profile(profile_id)
-        profile.require(chat_id, action)
-        if operation != "delete" and (not text or not text.strip() or len(text.encode("utf-16-le")) // 2 > 4096):
+        self._require_operation(profile, chat_id, operation)
+        if operation in {"send", "edit"} and (not text or not text.strip() or len(text.encode("utf-16-le")) // 2 > 4096):
             raise TelegramError("INVALID_INPUT", "Text must contain 1–4096 UTF-16 units.")
         if operation in {"edit", "delete"} and not message_id:
             raise TelegramError("INVALID_INPUT", "This operation requires message_id.")
+        if operation == "mark_read":
+            if text is not None or not message_id or not re.fullmatch(r"[1-9]\d{0,18}", message_id):
+                raise TelegramError("INVALID_INPUT", "mark_read requires a positive exact message_id and no text.")
+            await self.message(profile_id, chat_id, message_id)
         chat = await self.adapter(profile_id).chat(chat_id)
         return self.store.preview({"profile_id": profile_id, "mode": profile.mode, "chat_id": chat_id,
             "chat_title": chat.title, "operation": operation, "text": text,
@@ -181,15 +196,13 @@ class Service:
     async def commit(self, preview_id: str, idempotency_key: str) -> dict:
         saved = self.store.operation(idempotency_key, preview_id)
         if saved:
-            action = "send" if saved["action"] == "send" else "manage"
-            self.profile(saved["profile_id"]).require(saved["chat_id"], action)
+            self._require_operation(self.profile(saved["profile_id"]), saved["chat_id"], saved["action"])
             if saved["status"] == "complete":
                 return json.loads(saved["receipt"])
             raise TelegramError("OUTCOME_UNKNOWN", "This operation was already attempted; inspect Telegram before creating a new preview.")
         payload = self.store.get_preview(preview_id)
-        action = "send" if payload["operation"] == "send" else "manage"
         profile = self.profile(payload["profile_id"])
-        profile.require(payload["chat_id"], action)
+        self._require_operation(profile, payload["chat_id"], payload["operation"])
         if profile.mode != payload["mode"]:
             raise TelegramError("PROFILE_CHANGED", "Profile changed; prepare a new preview.")
         adapter = self.adapter(profile.id)
@@ -198,12 +211,14 @@ class Service:
             result = (await adapter.send_text(payload["chat_id"], payload["text"], payload["message_id"])).model_dump()
         elif payload["operation"] == "edit":
             result = (await adapter.edit(payload["chat_id"], payload["message_id"], payload["text"])).model_dump()
+        elif payload["operation"] == "mark_read":
+            result = await adapter.mark_read(payload["chat_id"], payload["message_id"])
         else:
             result = await adapter.delete(payload["chat_id"], payload["message_id"])
         if profile.mode == "bot" and payload["operation"] in {"edit", "delete"}:
             self.store.reconcile(profile.id, payload["chat_id"], payload["message_id"],
                                  result if payload["operation"] == "edit" else None)
-        receipt = {k: result[k] for k in ["profile_id", "mode", "chat_id", "message_id", "delivery", "deleted"]
+        receipt = {k: result[k] for k in ["profile_id", "mode", "chat_id", "message_id", "delivery", "deleted", "read"]
                    if k in result}
         receipt["operation"] = payload["operation"]
         self.store.complete(idempotency_key, receipt)

@@ -12,6 +12,7 @@ read_chats = []
 send_chats = []
 manage_chats = []
 download_chats = [] # Download also requires read_chats for the same chat.
+mark_read_chats = [] # Explicit mark-read requires read_chats too; no automatic read receipts.
 api_id_env = "TELEGRAM_API_ID"
 api_hash_env = "TELEGRAM_API_HASH"
 database_key_env = "TELEGRAM_DATABASE_KEY"

@@ -231,6 +231,12 @@ class TDAdapter:
         return {"profile_id": self.profile.id, "mode": "user", "chat_id": chat_id,
                 "message_id": message_id, "deleted": True}
 
+    async def mark_read(self, chat_id: str, message_id: str) -> dict:
+        await self.request({"@type": "viewMessages", "chat_id": int(chat_id),
+                            "message_ids": [int(message_id)], "source": None, "force_read": True})
+        return {"profile_id": self.profile.id, "mode": "user", "chat_id": chat_id,
+                "message_id": message_id, "read": True}
+
     async def close(self) -> None:
         if self.client:
             await self.client.close()

@@ -18,12 +18,13 @@ class Profile(BaseModel):
     send_chats: list[str] = Field(default_factory=list)
     manage_chats: list[str] = Field(default_factory=list)
     download_chats: list[str] = Field(default_factory=list)
+    mark_read_chats: list[str] = Field(default_factory=list)
     api_id_env: str = "TELEGRAM_API_ID"
     api_hash_env: str = "TELEGRAM_API_HASH"
     database_key_env: str = "TELEGRAM_DATABASE_KEY"
     bot_token_env: str = "TELEGRAM_BOT_TOKEN"
 
-    @field_validator("read_chats", "send_chats", "manage_chats", "download_chats")
+    @field_validator("read_chats", "send_chats", "manage_chats", "download_chats", "mark_read_chats")
     @classmethod
     def valid_chats(cls, values: list[str]) -> list[str]:
         if any(v != "*" and not re.fullmatch(r"-?[1-9]\d{0,19}", v) for v in values):
@@ -32,7 +33,8 @@ class Profile(BaseModel):
 
     def permits(self, chat_id: str, action: str) -> bool:
         allowed = {"read": self.read_chats, "send": self.send_chats,
-                   "manage": self.manage_chats, "download": self.download_chats}[action]
+                   "manage": self.manage_chats, "download": self.download_chats,
+                   "mark_read": self.mark_read_chats}[action]
         return "*" in allowed or str(chat_id) in allowed
 
     def require(self, chat_id: str, action: str) -> None:
