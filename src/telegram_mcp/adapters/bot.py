@@ -55,6 +55,15 @@ class BotAdapter:
                     title=raw.get("title") or raw.get("first_name") or "Telegram chat",
                     type=raw["type"])
 
+    async def status(self) -> dict:
+        try:
+            await self.call("getMe", {})
+            return {"authorized": True}
+        except TelegramError as error:
+            if error.code != "AUTH_REQUIRED":
+                raise
+            return {"authorized": False}
+
     async def send_text(self, chat_id: str, text: str, reply_to: str | None) -> Message:
         data = {"chat_id": chat_id, "text": text, "link_preview_options": {"is_disabled": True}}
         if reply_to:

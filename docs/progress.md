@@ -24,3 +24,17 @@
 - Doctor now detects the native library and reports personal credentials absent. Real login, chosen chat scopes and live Telegram acceptance remain unverified pending the user's terminal setup.
 - Working repository is local on feat/telegram-mcp; no remote publication or Codex MCP configuration change was performed.
 - Local MEMORY.md contains the project pointer and boundaries; no cloud memory write.
+
+## Continuation: attachment downloads, 2026-11-04
+
+- Starting HEAD: afa54de after 2189347; fresh baseline 68 tests passed. User's untracked `docs/remote-gateway-concept.md` was preserved.
+- Live status checked without sending or reading chat history: personal TDLib session returned authorizationStateReady. read/send/manage allowlists remain empty. Local configuration and credentials were not changed.
+- Added `telegram_profile_status` and terminal `status --profile personal`; report authorization and scopes without exposing account details or credentials.
+- Added `telegram_attachment_info` for permitted messages in both modes, and explicit `telegram_attachment_download` for personal mode. File provenance is checked through profile/chat/message/index, never caller-provided file ID.
+- Added separate `download_chats`, `download_roots` (both default empty) and `max_download_bytes` (20 MiB default). Download requires read plus download scope. Destination must be new and inside an existing configured directory; directory descriptors and O_NOFOLLOW prevent symlink traversal. Files are created with mode 0600.
+- TDLib downloads use a byte limit; declared and actual size are checked. Incomplete downloads and cache paths outside the managed profile directory are rejected. Destination is removed on errors/cancellation. Source cache fragments may remain in TDLib.
+- Ruling: serialize TDLib download requests per adapter so cancelling one transfer cannot cancel another request for the same file. Local copies run in worker threads; cancellation waits for their completion before closing/removing the destination.
+- Fixed voiceNote/videoNote attachment IDs using the pinned TDLib schema. MIME/name are untrusted sender metadata; no automatic file execution/opening.
+- Independent review found transfer cancellation, blocking disk I/O and relative root normalization issues; all reproduced RED then fixed GREEN. Additional AnyIO cancellation defect reproduced and fixed by shielding cleanup only.
+- Verification in the project: 91 tests passed (68 existing + 23 new), Ruff clean, git diff --check clean. New installed CLI status returned authorized=true and all four chat scopes empty. Independent reviewer confirmed the final AnyIO correction. No Telegram MCP entry found in the user Codex config; registration was not changed. Baseline tests involving Python threads stalled in the restricted execution sandbox; the same original auth tests passed outside it. Full suite is run outside the sandbox with synthetic TDLib/Bot API responses.
+- Scope of this increment: downloads and status. Media sending/albums, Bot API download, reactions/topics, unread/permalinks, subscriptions/drafts and administrator scopes remain tracked follow-ups. No real messages sent and no real attachments downloaded.

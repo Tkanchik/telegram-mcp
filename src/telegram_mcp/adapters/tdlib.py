@@ -1,4 +1,7 @@
 import asyncio
+from pathlib import Path
+
+import anyio
 
 from ..auth import td_parameters
 from ..config import Config, Profile
@@ -15,6 +18,7 @@ class TDAdapter:
         self.on_message = on_message
         self._ready = False
         self._start_lock = asyncio.Lock()
+        self._download_lock = asyncio.Lock()
         self._sends: dict[tuple, asyncio.Future] = {}
         self._outcomes: dict[tuple, dict] = {}
         if client is not None:
@@ -41,6 +45,46 @@ class TDAdapter:
         await self.ensure_ready()
         return await self.client.request(query)
 
+    async def status(self) -> dict:
+        try:
+            await self.ensure_ready()
+            state = await self.client.request({"@type": "getAuthorizationState"})
+            self._ready = state["@type"] == "authorizationStateReady"
+        except TelegramError as error:
+            if error.code != "AUTH_REQUIRED":
+                raise
+            self._ready = False
+        return {"authorized": self._ready}
+
+    async def download(self, file_id: str, max_bytes: int) -> Path:
+        # Serialize transfers so cancellation cannot stop another request for the same file.
+        async with self._download_lock:
+            try:
+                raw = await self.request({"@type": "downloadFile", "file_id": int(file_id),
+                                          "priority": 1, "offset": 0, "limit": max_bytes + 1,
+                                          "synchronous": True})
+            except (asyncio.CancelledError, TelegramError):
+                if self.client is not None:
+                    cleanup = asyncio.create_task(self.client.request({"@type": "cancelDownloadFile",
+                                                   "file_id": int(file_id), "only_if_pending": False}))
+                    with anyio.CancelScope(shield=True):
+                        while not cleanup.done():
+                            try:
+                                await asyncio.shield(cleanup)
+                            except asyncio.CancelledError:
+                                continue
+                            except TelegramError:
+                                break
+                        if not cleanup.cancelled():
+                            cleanup.exception()
+                raise
+        if raw.get("size", 0) > max_bytes:
+            raise TelegramError("MEDIA_TOO_LARGE", "Attachment exceeds the configured byte limit.")
+        local = raw.get("local", {})
+        if not local.get("is_downloading_completed") or not local.get("path"):
+            raise TelegramError("DOWNLOAD_INCOMPLETE", "Download did not complete; retry explicitly later.")
+        return Path(local["path"])
+
     def normalize(self, raw: dict, *, delivery: str = "received") -> Message:
         content = raw.get("content", {})
         kind = content.get("@type", "messageUnknown").removeprefix("message")
@@ -48,14 +92,20 @@ class TDAdapter:
         sender = raw.get("sender_id", {})
         reply = raw.get("reply_to") or {}
         attachments = []
-        media = content.get(kind[:1].lower() + kind[1:], {})
+        outer, inner = {"VoiceNote": ("voice_note", "voice"),
+                        "VideoNote": ("video_note", "video")}.get(
+                            kind, (kind[:1].lower() + kind[1:], kind[:1].lower() + kind[1:]))
+        metadata = content.get(outer, {})
+        media = metadata
         if kind == "Photo":
             sizes = media.get("sizes", [])
             media = sizes[-1].get("photo", {}) if sizes else {}
         else:
-            media = media.get(kind[:1].lower() + kind[1:], {}) if isinstance(media, dict) else {}
+            media = media.get(inner, {}) if isinstance(media, dict) else {}
         if isinstance(media, dict) and "id" in media:
             attachments = [{"file_id": str(media["id"]), "file_size": media.get("size", 0)}]
+            attachments[0].update({key: metadata[key] for key in ("file_name", "mime_type")
+                                   if key in metadata})
         return Message(
             profile_id=self.profile.id, mode="user", chat_id=str(raw["chat_id"]),
             message_id=str(raw["id"]), text=text.get("text", "") if isinstance(text, dict) else "",

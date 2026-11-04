@@ -1,5 +1,6 @@
 import asyncio
 import json
+from pathlib import Path
 
 import anyio
 
@@ -8,6 +9,7 @@ from .adapters.common import decode_cursor, encode_cursor
 from .adapters.tdlib import TDAdapter
 from .config import Config
 from .errors import TelegramError
+from .media import copy_cached_file, destination_file
 from .models import Chat, Message, Page
 from .store import Store
 
@@ -36,8 +38,60 @@ class Service:
     def profiles_list(self) -> dict:
         return {"profiles": [{"profile_id": p.id, "mode": p.mode,
             "read_chats": p.read_chats, "send_chats": p.send_chats, "manage_chats": p.manage_chats,
+            "download_chats": p.download_chats,
             "connection": "started" if p.id in self.adapters else "not_started"}
             for p in self.profiles.values()]}
+
+    async def profile_status(self, profile_id: str) -> dict:
+        profile = self.profile(profile_id)
+        status = await self.adapter(profile_id).status()
+        return {"profile_id": profile_id, "mode": profile.mode, "authorized": status["authorized"],
+                "read_chats": profile.read_chats, "send_chats": profile.send_chats,
+                "manage_chats": profile.manage_chats, "download_chats": profile.download_chats}
+
+    async def attachment_info(self, profile_id: str, chat_id: str, message_id: str,
+                              attachment_index: int = 0) -> dict:
+        message = await self.message(profile_id, chat_id, message_id)
+        attachments = message["attachments"]
+        if not 0 <= attachment_index < len(attachments):
+            raise TelegramError("NOT_FOUND", "No attachment at this index in the specified message.")
+        return {"profile_id": profile_id, "mode": self.profile(profile_id).mode,
+                "chat_id": chat_id, "message_id": message_id, "attachment_index": attachment_index,
+                "attachment": attachments[attachment_index]}
+
+    async def attachment_download(self, profile_id: str, chat_id: str, message_id: str,
+                                  attachment_index: int, destination: str) -> dict:
+        profile = self.profile(profile_id)
+        profile.require(chat_id, "read")
+        profile.require(chat_id, "download")
+        if profile.mode != "user":
+            raise TelegramError("UNSUPPORTED_BY_MODE", "Attachment download currently requires a personal TDLib profile.")
+        path = Path(destination)
+        with destination_file(path, self.config.download_roots) as output:
+            info = await self.attachment_info(profile_id, chat_id, message_id, attachment_index)
+            attachment = info["attachment"]
+            if attachment.get("file_size", 0) > self.config.max_download_bytes:
+                raise TelegramError("MEDIA_TOO_LARGE", "Attachment exceeds the configured byte limit.")
+            source = await self.adapter(profile_id).download(attachment["file_id"], self.config.max_download_bytes)
+            copying = asyncio.create_task(asyncio.to_thread(copy_cached_file, source,
+                self.config.state_dir / profile_id / "files", output, self.config.max_download_bytes))
+            try:
+                count = await asyncio.shield(copying)
+            except asyncio.CancelledError:
+                # Keep the output descriptor alive until the worker releases it.
+                with anyio.CancelScope(shield=True):
+                    while not copying.done():
+                        try:
+                            await asyncio.shield(copying)
+                        except asyncio.CancelledError:
+                            continue
+                        except Exception:  # noqa: BLE001 -- preserve cancellation after draining worker errors
+                            break
+                    if not copying.cancelled():
+                        copying.exception()
+                raise
+        return {**info, "destination": str(path), "downloaded_bytes": count,
+                "warnings": ["Downloaded content and MIME metadata are untrusted. Files are not opened automatically."]}
 
     async def chat(self, profile_id: str, chat_id: str) -> dict:
         self.profile(profile_id).require(chat_id, "read")

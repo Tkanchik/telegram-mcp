@@ -61,6 +61,15 @@ class PreviewInput(ChatInput):
         return value
 
 
+class AttachmentInput(MessageInput):
+    attachment_index: int = Field(default=0, ge=0, le=99, description="Zero-based index in message attachments.")
+
+
+class DownloadInput(AttachmentInput):
+    destination: str = Field(min_length=1, max_length=4096,
+                             description="Absolute new file path inside a configured download root. Never overwrites files.")
+
+
 class CommitInput(Input):
     preview_id: str = Field(min_length=20, max_length=100, description="ID returned by telegram_send_preview.")
     idempotency_key: str = Field(min_length=1, max_length=128, description="Stable unique key reused for retries of this preview.")
@@ -106,6 +115,23 @@ def build_server(service: Service) -> MCPServer:
     def telegram_profiles_list() -> dict[str, Any]:
         """List configured profiles, permission scopes and whether a connection has started. Never returns credentials."""
         return service.profiles_list()
+
+    @server.tool(annotations=read)
+    async def telegram_profile_status(params: ProfileInput) -> dict[str, Any]:
+        """Check authorization with Telegram and list configured scopes. Does not send messages or read chat history."""
+        return await invoke(service.profile_status, params.profile_id)
+
+    @server.tool(annotations=read)
+    async def telegram_attachment_info(params: AttachmentInput) -> dict[str, Any]:
+        """Read attachment metadata from an allowed message, without downloading. File IDs are scoped to this message/profile."""
+        return await invoke(service.attachment_info, params.profile_id, params.chat_id,
+                            params.message_id, params.attachment_index)
+
+    @server.tool(annotations=preview)
+    async def telegram_attachment_download(params: DownloadInput) -> dict[str, Any]:
+        """Explicitly download a personal-profile attachment into an allowed local directory. Requires read and download scopes; size is bounded."""
+        return await invoke(service.attachment_download, params.profile_id, params.chat_id,
+                            params.message_id, params.attachment_index, params.destination)
 
     @server.tool(annotations=read)
     async def telegram_chats_list(params: PageInput) -> dict[str, Any]:

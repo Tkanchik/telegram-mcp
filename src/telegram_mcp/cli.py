@@ -21,6 +21,8 @@ def parser() -> argparse.ArgumentParser:
     commands = result.add_subparsers(dest="command", required=True)
     commands.add_parser("serve", help="Serve MCP over stdio")
     commands.add_parser("doctor", help="Check configuration without contacting Telegram")
+    status = commands.add_parser("status", help="Check profile authorization without reading chats or sending messages")
+    status.add_argument("--profile", required=True)
     setup = commands.add_parser("setup", help="Store credentials privately using interactive terminal prompts")
     setup.add_argument("--profile", required=True)
     login = commands.add_parser("login", help="Authorize a personal profile interactively")
@@ -53,6 +55,15 @@ async def run_interactive(config, args):
     from .adapters.tdlib import TDAdapter
     from .auth import terminal_login
     from .store import Store
+
+    if args.command == "status":
+        from .service import Service
+        service = Service(config)
+        try:
+            print(json.dumps(await service.profile_status(args.profile), ensure_ascii=False, indent=2))
+        finally:
+            await service.close()
+        return
 
     profile = next((p for p in config.profiles if p.id == args.profile), None)
     if profile is None:

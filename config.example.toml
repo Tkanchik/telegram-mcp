@@ -2,6 +2,8 @@ state_dir = ".state"
 tdlib_path = "native/lib/libtdjson.so"
 request_timeout = 30
 preview_ttl = 300
+download_roots = [] # Existing allowed directories, absolute or relative to this TOML.
+max_download_bytes = 20971520 # 20 MiB per attachment; TDLib also enforces a bounded transfer.
 
 [[profiles]]
 id = "personal"
@@ -9,6 +11,7 @@ mode = "user"
 read_chats = []
 send_chats = []
 manage_chats = []
+download_chats = [] # Download also requires read_chats for the same chat.
 api_id_env = "TELEGRAM_API_ID"
 api_hash_env = "TELEGRAM_API_HASH"
 database_key_env = "TELEGRAM_DATABASE_KEY"
