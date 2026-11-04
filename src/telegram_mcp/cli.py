@@ -20,6 +20,8 @@ def parser() -> argparse.ArgumentParser:
     commands = result.add_subparsers(dest="command", required=True)
     commands.add_parser("serve", help="Serve MCP over stdio")
     commands.add_parser("doctor", help="Check configuration without contacting Telegram")
+    setup = commands.add_parser("setup", help="Store credentials privately using interactive terminal prompts")
+    setup.add_argument("--profile", required=True)
     login = commands.add_parser("login", help="Authorize a personal profile interactively")
     login.add_argument("--profile", required=True)
     discover = commands.add_parser("discover", help="List chat IDs in this terminal to configure permissions")
@@ -64,6 +66,8 @@ def main(argv=None) -> int:
     args = parser().parse_args(argv)
     try:
         config = load_config(args.config)
+        from .credentials import load_credentials
+        load_credentials(config)
         if args.command == "doctor":
             profiles = []
             for p in config.profiles:
@@ -72,6 +76,18 @@ def main(argv=None) -> int:
                     "credentials_present": all(bool(os.environ.get(getattr(p, f"{name}_env"))) for name in fields)})
             print(json.dumps({"tdlib_detected": bool(config.tdlib_path or ctypes.util.find_library("tdjson")),
                               "profiles": profiles}, ensure_ascii=False, indent=2))
+        elif args.command == "setup":
+            from .credentials import setup_credentials
+            from .store import Store
+            profile = next((p for p in config.profiles if p.id == args.profile), None)
+            if profile is None:
+                raise TelegramError("PROFILE_NOT_FOUND", "Choose a configured profile.")
+            store = Store(config.state_dir)
+            try:
+                setup_credentials(config, profile, ask)
+                print("Credentials stored locally with owner-only permissions.")
+            finally:
+                store.close()
         elif args.command == "serve":
             from .server import build_server
             from .service import Service

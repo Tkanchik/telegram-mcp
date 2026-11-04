@@ -1,0 +1,23 @@
+state_dir = ".state"
+tdlib_path = "native/lib/libtdjson.so"
+request_timeout = 30
+preview_ttl = 300
+
+[[profiles]]
+id = "personal"
+mode = "user"
+read_chats = []
+send_chats = []
+manage_chats = []
+api_id_env = "TELEGRAM_API_ID"
+api_hash_env = "TELEGRAM_API_HASH"
+database_key_env = "TELEGRAM_DATABASE_KEY"
+
+# Optional bot; setup stores its token separately from the personal profile.
+# [[profiles]]
+# id = "bot"
+# mode = "bot"
+# read_chats = []
+# send_chats = []
+# manage_chats = []
+# bot_token_env = "TELEGRAM_BOT_TOKEN"

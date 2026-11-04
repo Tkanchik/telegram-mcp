@@ -76,4 +76,7 @@ def load_config(path: Path) -> Config:
         data = tomllib.load(stream)
     state = Path(data.get("state_dir", ".state")).expanduser()
     data["state_dir"] = state if state.is_absolute() else path.absolute().parent / state
+    if data.get("tdlib_path"):
+        library = Path(data["tdlib_path"]).expanduser()
+        data["tdlib_path"] = str(library if library.is_absolute() else path.absolute().parent / library)
     return Config.model_validate(data)

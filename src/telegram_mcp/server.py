@@ -89,7 +89,7 @@ def build_server(service: Service) -> MCPServer:
             return await fn(*args)
         except TelegramError as error:
             raise error_type(json.dumps(error.as_dict())) from None
-        except Exception:
+        except Exception:  # noqa: BLE001 -- never expose upstream exception payloads or secrets
             raise error_type("INTERNAL_ERROR: Operation failed; run the terminal doctor command.") from None
 
     @server.tool(annotations=read)

@@ -83,3 +83,14 @@ async def test_api_error_is_sanitized_and_has_retry_delay():
     assert error.value.retry_after == 42
     assert "secret" not in str(error.value)
     await client.close()
+
+
+async def test_close_is_idempotent():
+    class StrictNative(Native):
+        def destroy(self):
+            assert not self.destroyed, "Native handle was destroyed twice"
+            super().destroy()
+    native = StrictNative()
+    client = TDClient(native=native)
+    await client.close()
+    await client.close()

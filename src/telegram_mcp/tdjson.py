@@ -55,6 +55,8 @@ class TDClient:
         self._pending: dict[str, asyncio.Future] = {}
         self._receiver: asyncio.Task | None = None
         self._closed = False
+        self._destroyed = False
+        self._close_lock = asyncio.Lock()
         self.authorization_state = {"@type": "authorizationStateUnknown"}
 
     @property
@@ -100,7 +102,7 @@ class TDClient:
                         self.authorization_state = event["authorization_state"]
                     if self.on_update:
                         self.on_update(event)
-        except Exception:
+        except Exception:  # noqa: BLE001 -- fail pending calls without exposing native event contents
             self._closed = True
             self._fail_pending("TDLib receiver stopped; reconnect the profile.")
 
@@ -110,8 +112,12 @@ class TDClient:
                 future.set_exception(TelegramError("CLOSED", message))
 
     async def close(self) -> None:
-        self._closed = True
-        self._fail_pending("The Telegram client has closed.")
-        if self._receiver:
-            await self._receiver
-        self.native.destroy()
+        async with self._close_lock:
+            if self._destroyed:
+                return
+            self._closed = True
+            self._fail_pending("The Telegram client has closed.")
+            if self._receiver:
+                await self._receiver
+            self.native.destroy()
+            self._destroyed = True
