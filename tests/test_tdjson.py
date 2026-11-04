@@ -83,6 +83,7 @@ async def test_api_error_is_sanitized_and_has_retry_delay():
         await task
     assert error.value.retry_after == 42
     assert "secret" not in str(error.value)
+    assert "getMe" in str(error.value)
     await client.close()
 
 

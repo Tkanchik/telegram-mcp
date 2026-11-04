@@ -80,8 +80,10 @@ class TDClient:
             self.native.send(json.dumps({**query, "@extra": key}).encode())
             result = await asyncio.wait_for(future, self.timeout)
             if result.get("@type") == "error":
-                raise api_error(result.get("code", 0), result.get("message", ""))
-            return result
+                error = api_error(result.get("code", 0), result.get("message", ""))
+                raise TelegramError(error.code, f"TDLib {query['@type']}: {error.message}",
+                                    retry_after=error.retry_after)
+            return {name: value for name, value in result.items() if name != "@extra"}
         except TimeoutError:
             raise TelegramError("NETWORK_ERROR", "Telegram request timed out; outcome may be unknown.") from None
         finally:

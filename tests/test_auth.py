@@ -1,4 +1,6 @@
 import base64
+import json
+import queue
 
 import pytest
 
@@ -46,3 +48,49 @@ async def test_login_will_not_register_new_account(tmp_path):
                   lambda *args, **kwargs: "")
     with pytest.raises(TelegramError, match="AUTH_UNSUPPORTED"):
         await login.handle({"@type": "authorizationStateWaitRegistration"})
+
+
+async def test_login_does_not_repeat_initialization_for_transport_metadata(tmp_path, monkeypatch):
+    from telegram_mcp.auth import terminal_login
+    from telegram_mcp.tdjson import TDClient
+    for name, value in [("TELEGRAM_API_ID", "12345"), ("TELEGRAM_API_HASH", "fake-hash"),
+                        ("TELEGRAM_DATABASE_KEY", "fake-database-key")]:
+        monkeypatch.setenv(name, value)
+    class Native:
+        def __init__(self):
+            self.events = queue.Queue()
+            self.methods = []
+            self.destroyed = False
+        def send(self, data):
+            query = json.loads(data)
+            method = query["@type"]
+            self.methods.append(method)
+            if method == "getAuthorizationState":
+                state = {"@type": "authorizationStateWaitTdlibParameters"}
+                self.events.put({"@type": "updateAuthorizationState", "authorization_state": state})
+                self.events.put({**state, "@extra": query["@extra"]})
+                return
+            if method == "setTdlibParameters":
+                if self.methods.count(method) > 1:
+                    self.events.put({"@type": "error", "code": 400,
+                        "message": "Initialization parameters are already set", "@extra": query["@extra"]})
+                    return
+                state = {"@type": "authorizationStateWaitPhoneNumber"}
+            else:
+                state = {"@type": "authorizationStateReady"}
+            self.events.put({"@type": "updateAuthorizationState", "authorization_state": state})
+            self.events.put({"@type": "ok", "@extra": query["@extra"]})
+        def receive(self, timeout):
+            try:
+                return json.dumps(self.events.get(timeout=timeout)).encode()
+            except queue.Empty:
+                return None
+        def destroy(self):
+            self.destroyed = True
+    native = Native()
+    monkeypatch.setattr("telegram_mcp.tdjson.TDClient", lambda library, timeout, on_update:
+                        TDClient(timeout=timeout, on_update=on_update, native=native))
+    await terminal_login(Config(state_dir=tmp_path), Profile(id="p", mode="user"),
+                         lambda *args, **kw: "fake-phone")
+    assert native.methods == ["getAuthorizationState", "setTdlibParameters", "setAuthenticationPhoneNumber"]
+    assert native.destroyed
