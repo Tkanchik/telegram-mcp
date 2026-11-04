@@ -46,3 +46,41 @@ def test_credentials_reject_open_permissions_and_symlink(tmp_path):
     path.symlink_to(target)
     with pytest.raises(TelegramError, match="CREDENTIALS_UNSAFE"):
         load_credentials(Config(state_dir=tmp_path))
+
+
+def test_setup_strips_pasted_whitespace_and_only_hides_hash(tmp_path, monkeypatch):
+    from telegram_mcp.config import Config, Profile
+    for name in ["TELEGRAM_API_ID", "TELEGRAM_API_HASH"]:
+        monkeypatch.delenv(name, raising=False)
+    calls = []
+    answers = iter(["  12345\n", "  fake-hash\n"])
+    def ask(label, secret=False):
+        calls.append((label, secret))
+        return next(answers)
+    setup_credentials(Config(state_dir=tmp_path), Profile(id="p", mode="user"), ask)
+    saved = json.loads((tmp_path / "credentials.json").read_text())
+    assert saved["TELEGRAM_API_ID"] == "12345"
+    assert saved["TELEGRAM_API_HASH"] == "fake-hash"
+    assert [secret for _, secret in calls] == [False, True]
+
+
+def test_setup_retries_invalid_api_id_without_printing_it(tmp_path, monkeypatch, capsys):
+    from telegram_mcp.config import Config, Profile
+    for name in ["TELEGRAM_API_ID", "TELEGRAM_API_HASH"]:
+        monkeypatch.delenv(name, raising=False)
+    answers = iter(["mistaken-hash-value", "", "0", "12345", "fake-hash"])
+    setup_credentials(Config(state_dir=tmp_path), Profile(id="p", mode="user"),
+                      lambda *args, **kw: next(answers))
+    assert json.loads((tmp_path / "credentials.json").read_text())["TELEGRAM_API_ID"] == "12345"
+    output = capsys.readouterr()
+    assert "mistaken-hash-value" not in output.out + output.err
+    assert "api_id" in output.err
+
+
+def test_invalid_environment_id_explains_how_to_correct_it(tmp_path, monkeypatch):
+    from telegram_mcp.config import Config, Profile
+    monkeypatch.setenv("TELEGRAM_API_ID", "mistaken-hash-value")
+    with pytest.raises(TelegramError, match="unset") as error:
+        setup_credentials(Config(state_dir=tmp_path), Profile(id="p", mode="user"),
+                          lambda *args, **kw: pytest.fail("must not prompt with invalid environment"))
+    assert "mistaken-hash-value" not in str(error.value)

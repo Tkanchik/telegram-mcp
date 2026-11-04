@@ -2,6 +2,7 @@ import json
 import os
 import secrets
 import stat
+import sys
 import tempfile
 
 from .config import Config, Profile, private_directory
@@ -44,12 +45,21 @@ def setup_credentials(config: Config, profile: Profile, ask) -> None:
         name = getattr(profile, f"{field}_env")
         if name in saved:
             continue
-        value = os.environ.get(name) or ask(f"{name}: ", secret=True)
-        if not value:
-            raise TelegramError("CONFIG_REQUIRED", "Credential setup cancelled.")
-        if field == "api_id" and (not value.isdecimal() or int(value) <= 0):
-            raise TelegramError("CONFIG_ERROR", "API ID must be a positive integer.")
-        saved[name] = value
+        from_environment = os.environ.get(name) or None
+        hint = " (App api_id, digits only)" if field == "api_id" else " (hidden input)"
+        while True:
+            value = (from_environment if from_environment is not None
+                     else ask(f"{name}{hint}: ", secret=field != "api_id")).strip()
+            if field == "api_id" and (not value.isascii() or not value.isdecimal()
+                                      or not 0 < int(value) <= 2147483647):
+                if from_environment is not None:
+                    raise TelegramError("CONFIG_ERROR", f"API ID must be a positive integer; fix or unset {name} before setup.")
+                print("Enter the number from App api_id, not App api_hash. Press Ctrl+C to cancel.", file=sys.stderr)
+                continue
+            if not value:
+                raise TelegramError("CONFIG_REQUIRED", "Credential setup cancelled.")
+            saved[name] = value
+            break
     if profile.mode == "user" and profile.database_key_env not in saved:
         saved[profile.database_key_env] = os.environ.get(profile.database_key_env) or secrets.token_urlsafe(48)
     with tempfile.NamedTemporaryFile(mode="w", dir=config.state_dir, delete=False) as stream:
