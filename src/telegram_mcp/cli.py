@@ -1,0 +1,88 @@
+import argparse
+import asyncio
+import ctypes.util
+import getpass
+import json
+import os
+import sys
+import tomllib
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from .config import load_config
+from .errors import TelegramError
+
+
+def parser() -> argparse.ArgumentParser:
+    result = argparse.ArgumentParser(description="Local Telegram MCP server")
+    result.add_argument("--config", type=Path, required=True, help="Path to the TOML configuration")
+    commands = result.add_subparsers(dest="command", required=True)
+    commands.add_parser("serve", help="Serve MCP over stdio")
+    commands.add_parser("doctor", help="Check configuration without contacting Telegram")
+    login = commands.add_parser("login", help="Authorize a personal profile interactively")
+    login.add_argument("--profile", required=True)
+    discover = commands.add_parser("discover", help="List chat IDs in this terminal to configure permissions")
+    discover.add_argument("--profile", required=True)
+    discover.add_argument("--limit", type=int, default=50, choices=range(1, 101), metavar="1..100")
+    return result
+
+
+def ask(label: str, secret: bool = False) -> str:
+    if not sys.stdin.isatty():
+        raise TelegramError("TERMINAL_REQUIRED", "Run login from an interactive terminal.")
+    return getpass.getpass(label) if secret else input(label)
+
+
+async def run_interactive(config, args):
+    from .adapters.tdlib import TDAdapter
+    from .auth import terminal_login
+    from .store import Store
+
+    profile = next((p for p in config.profiles if p.id == args.profile), None)
+    if profile is None:
+        raise TelegramError("PROFILE_NOT_FOUND", "Choose a configured profile.")
+    if profile.mode != "user":
+        raise TelegramError("UNSUPPORTED_BY_MODE", "This command is for personal TDLib profiles.")
+    store = Store(config.state_dir)
+    try:
+        if args.command == "login":
+            await terminal_login(config, profile, ask)
+            print("Telegram authorization complete.")
+        else:
+            adapter = TDAdapter(config, profile)
+            try:
+                page = await adapter.chats(args.limit, None)
+                print(json.dumps(page.model_dump(), ensure_ascii=False, indent=2))
+            finally:
+                await adapter.close()
+    finally:
+        store.close()
+
+
+def main(argv=None) -> int:
+    args = parser().parse_args(argv)
+    try:
+        config = load_config(args.config)
+        if args.command == "doctor":
+            profiles = []
+            for p in config.profiles:
+                fields = ["api_id", "api_hash", "database_key"] if p.mode == "user" else ["bot_token"]
+                profiles.append({"profile_id": p.id, "mode": p.mode,
+                    "credentials_present": all(bool(os.environ.get(getattr(p, f"{name}_env"))) for name in fields)})
+            print(json.dumps({"tdlib_detected": bool(config.tdlib_path or ctypes.util.find_library("tdjson")),
+                              "profiles": profiles}, ensure_ascii=False, indent=2))
+        elif args.command == "serve":
+            from .server import build_server
+            from .service import Service
+            build_server(Service(config)).run(transport="stdio")
+        else:
+            asyncio.run(run_interactive(config, args))
+        return 0
+    except TelegramError as error:
+        print(str(error), file=sys.stderr)
+    except (OSError, ValidationError, ValueError, tomllib.TOMLDecodeError):
+        print("CONFIG_ERROR: Check the configuration file, paths and permissions.", file=sys.stderr)
+    except KeyboardInterrupt:
+        return 130
+    return 1
