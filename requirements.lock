@@ -32,8 +32,6 @@ rpds-py==2026.9.1
 ruff==0.17.3
 sse-starlette==3.6.0
 starlette==1.10.0
-# Editable Git install with no remote (telegram-local-mcp==0.1.0)
--e /home/larp/Documents/Codex/2026-11-04/jxb/outputs/telegram-mcp
 truststore==0.10.5
 typing-inspection==0.4.4
 typing_extensions==4.16.0

@@ -67,3 +67,11 @@ def test_doctor_does_not_print_secrets(tmp_path, monkeypatch, capsys):
     output = capsys.readouterr()
     assert "not-to-be-printed" not in output.out + output.err
     assert json.loads(output.out)["profiles"][0]["credentials_present"] is True
+
+
+def test_doctor_does_not_report_nonexistent_library_as_detected(tmp_path, capsys):
+    from telegram_mcp.cli import main
+    path = tmp_path / "config.toml"
+    path.write_text('state_dir="state"\ntdlib_path="missing.so"\n')
+    assert main(["--config", str(path), "doctor"]) == 0
+    assert json.loads(capsys.readouterr().out)["tdlib_detected"] is False

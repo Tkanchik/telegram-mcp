@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import ctypes
 import ctypes.util
 import getpass
 import json
@@ -34,6 +35,18 @@ def ask(label: str, secret: bool = False) -> str:
     if not sys.stdin.isatty():
         raise TelegramError("TERMINAL_REQUIRED", "Run login from an interactive terminal.")
     return getpass.getpass(label) if secret else input(label)
+
+
+def library_available(path: str | None) -> bool:
+    location = path or ctypes.util.find_library("tdjson")
+    if not location:
+        return False
+    try:
+        library = ctypes.CDLL(location)
+        return all(hasattr(library, name) for name in ["td_json_client_create", "td_json_client_send",
+                   "td_json_client_receive", "td_json_client_destroy"])
+    except OSError:
+        return False
 
 
 async def run_interactive(config, args):
@@ -74,7 +87,7 @@ def main(argv=None) -> int:
                 fields = ["api_id", "api_hash", "database_key"] if p.mode == "user" else ["bot_token"]
                 profiles.append({"profile_id": p.id, "mode": p.mode,
                     "credentials_present": all(bool(os.environ.get(getattr(p, f"{name}_env"))) for name in fields)})
-            print(json.dumps({"tdlib_detected": bool(config.tdlib_path or ctypes.util.find_library("tdjson")),
+            print(json.dumps({"tdlib_detected": library_available(config.tdlib_path),
                               "profiles": profiles}, ensure_ascii=False, indent=2))
         elif args.command == "setup":
             from .credentials import setup_credentials
