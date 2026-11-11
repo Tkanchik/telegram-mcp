@@ -231,15 +231,20 @@ async def test_cancelled_download_removes_partial_destination(tmp_path):
         await svc.close()
 
 
-async def test_bot_download_rejects_without_network_and_info_uses_index(tmp_path):
+async def test_bot_download_uses_index_provenance(tmp_path):
     from telegram_mcp.models import Message
     svc, td, _, target = make_service(tmp_path, mode="bot")
     svc.on_message(Message(profile_id="p", mode="bot", chat_id="1", message_id="42",
                            attachments=[{"file_id": "bot-file", "file_size": 5}]))
+    async def download(file_id, max_bytes):
+        assert file_id == "bot-file" and max_bytes == 8
+        return b"hello"
+    svc.adapters["p"].download_bytes = download
     try:
         assert (await svc.attachment_info("p", "1", "42"))["attachment"]["file_id"] == "bot-file"
-        with pytest.raises(TelegramError, match="UNSUPPORTED_BY_MODE"):
-            await svc.attachment_download("p", "1", "42", 0, str(target / "file"))
+        result = await svc.attachment_download("p", "1", "42", 0, str(target / "file"))
+        assert result["downloaded_bytes"] == 5
+        assert (target / "file").read_bytes() == b"hello"
         assert td.queries == []
     finally:
         await svc.close()

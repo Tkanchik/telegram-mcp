@@ -19,12 +19,13 @@ class Profile(BaseModel):
     manage_chats: list[str] = Field(default_factory=list)
     download_chats: list[str] = Field(default_factory=list)
     mark_read_chats: list[str] = Field(default_factory=list)
+    react_chats: list[str] = Field(default_factory=list)
     api_id_env: str = "TELEGRAM_API_ID"
     api_hash_env: str = "TELEGRAM_API_HASH"
     database_key_env: str = "TELEGRAM_DATABASE_KEY"
     bot_token_env: str = "TELEGRAM_BOT_TOKEN"
 
-    @field_validator("read_chats", "send_chats", "manage_chats", "download_chats", "mark_read_chats")
+    @field_validator("read_chats", "send_chats", "manage_chats", "download_chats", "mark_read_chats", "react_chats")
     @classmethod
     def valid_chats(cls, values: list[str]) -> list[str]:
         if any(v != "*" and not re.fullmatch(r"-?[1-9]\d{0,19}", v) for v in values):
@@ -34,7 +35,7 @@ class Profile(BaseModel):
     def permits(self, chat_id: str, action: str) -> bool:
         allowed = {"read": self.read_chats, "send": self.send_chats,
                    "manage": self.manage_chats, "download": self.download_chats,
-                   "mark_read": self.mark_read_chats}[action]
+                   "mark_read": self.mark_read_chats, "react": self.react_chats}[action]
         return "*" in allowed or str(chat_id) in allowed
 
     def require(self, chat_id: str, action: str) -> None:
@@ -57,6 +58,8 @@ class Config(BaseModel):
     preview_ttl: int = Field(default=300, ge=10, le=3600)
     download_roots: list[Path] = Field(default_factory=list)
     max_download_bytes: int = Field(default=20 * 1024 * 1024, ge=1, le=2 * 1024 * 1024 * 1024)
+    upload_roots: list[Path] = Field(default_factory=list)
+    max_upload_bytes: int = Field(default=20 * 1024 * 1024, ge=1, le=50 * 1024 * 1024)
     profiles: list[Profile] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -84,9 +87,11 @@ def load_config(path: Path) -> Config:
     if data.get("tdlib_path"):
         library = Path(data["tdlib_path"]).expanduser()
         data["tdlib_path"] = str(library if library.is_absolute() else path.absolute().parent / library)
-    if "download_roots" in data:
-        data["download_roots"] = [Path(os.path.abspath(Path(root).expanduser()
+    for key in ("download_roots", "upload_roots"):
+        if key not in data:
+            continue
+        data[key] = [Path(os.path.abspath(Path(root).expanduser()
                                   if Path(root).expanduser().is_absolute()
                                   else path.absolute().parent / Path(root).expanduser()))
-                                  for root in data["download_roots"]]
+                                  for root in data[key]]
     return Config.model_validate(data)

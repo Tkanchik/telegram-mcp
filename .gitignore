@@ -7,6 +7,8 @@ build/
 dist/
 .state/
 config.local.toml
+config.local.toml.*
+graphify-out/cache/
 *.session
 *.sqlite*
 .superpowers/

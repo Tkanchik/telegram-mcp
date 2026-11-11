@@ -4,6 +4,8 @@ request_timeout = 30
 preview_ttl = 300
 download_roots = [] # Existing allowed directories, absolute or relative to this TOML.
 max_download_bytes = 20971520 # 20 MiB per attachment; TDLib also enforces a bounded transfer.
+upload_roots = [] # Existing source directories allowed for media previews.
+max_upload_bytes = 20971520 # Per attachment, at most 50 MiB.
 
 [[profiles]]
 id = "personal"
@@ -13,6 +15,7 @@ send_chats = []
 manage_chats = []
 download_chats = [] # Download also requires read_chats for the same chat.
 mark_read_chats = [] # Explicit mark-read requires read_chats too; no automatic read receipts.
+react_chats = [] # Ordinary reactions require read_chats too; paid reactions are never requested.
 api_id_env = "TELEGRAM_API_ID"
 api_hash_env = "TELEGRAM_API_HASH"
 database_key_env = "TELEGRAM_DATABASE_KEY"

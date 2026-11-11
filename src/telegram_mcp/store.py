@@ -28,6 +28,13 @@ class Store:
         if path.is_symlink():
             self.close()
             raise TelegramError("CONFIG_ERROR", "State database must not be a symbolic link.")
+        try:
+            self._open_database(path)
+        except sqlite3.Error:
+            self.close()
+            raise TelegramError("STATE_ERROR", "Cannot open the local state database; preserve it and check its integrity.") from None
+
+    def _open_database(self, path: Path) -> None:
         self.db = sqlite3.connect(path, isolation_level=None)
         os.chmod(path, 0o600)
         self.db.row_factory = sqlite3.Row
@@ -94,11 +101,21 @@ class Store:
     def reserve(self, key: str, preview_id: str, payload: dict) -> None:
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
         try:
+            self.db.execute("BEGIN IMMEDIATE")
             self.db.execute("INSERT INTO operations VALUES (?,?,?,?,?,?,?,NULL)",
                 (key, preview_id, payload["profile_id"], payload["chat_id"],
                  payload["operation"], digest, "pending"))
+            if payload.get("attachments"):
+                self.db.execute("INSERT INTO kv VALUES (?,?)", (f"upload_refs:{preview_id}",
+                    json.dumps([item["path"] for item in payload["attachments"]])))
+            self.db.execute("COMMIT")
         except sqlite3.IntegrityError:
+            self.db.execute("ROLLBACK")
             raise TelegramError("PREVIEW_USED", "This preview was already committed; use the original key to inspect its result.") from None
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
 
     def complete(self, key: str, receipt: dict) -> None:
         self.db.execute("UPDATE operations SET status='complete', receipt=? WHERE key=?",

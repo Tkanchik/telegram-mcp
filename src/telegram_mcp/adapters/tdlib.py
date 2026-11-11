@@ -6,6 +6,7 @@ import anyio
 from ..auth import td_parameters
 from ..config import Config, Profile
 from ..errors import TelegramError
+from ..media_upload import validate_items
 from ..models import Chat, Message, Page
 from ..tdjson import TDClient
 from .common import decode_cursor, encode_cursor, timestamp
@@ -197,12 +198,18 @@ class TDAdapter:
         return {"@type": "inputMessageText", "text": {"@type": "formattedText", "text": text, "entities": []},
                 "link_preview_options": {"@type": "linkPreviewOptions", "is_disabled": True}, "clear_draft": False}
 
-    async def send_text(self, chat_id: str, text: str, reply_to: str | None) -> Message:
-        raw = await self.request({"@type": "sendMessage", "chat_id": int(chat_id), "topic_id": None,
+    async def send_text(self, chat_id: str, text: str, reply_to: str | None, topic_id: str | None = None) -> Message:
+        raw = await self.request({"@type": "sendMessage", "chat_id": int(chat_id),
+            "topic_id": {"@type": "messageTopicForum", "forum_topic_id": int(topic_id)} if topic_id else None,
             "reply_to": {"@type": "inputMessageReplyToMessage", "message_id": int(reply_to)} if reply_to else None,
             "options": {"@type": "messageSendOptions", "paid_message_star_count": 0, "allow_paid_broadcast": False},
             "reply_markup": None, "input_message_content": self.text_content(text)})
+        return await self._finalize_send(raw)
+
+    async def _finalize_send(self, raw: dict) -> Message:
         state = raw.get("sending_state")
+        if state and state.get("@type") == "messageSendingStateFailed":
+            raise TelegramError("SEND_FAILED", "Telegram reported that the message was not sent.")
         if state:
             key = (raw["chat_id"], raw["id"])
             future = asyncio.get_running_loop().create_future()
@@ -220,6 +227,55 @@ class TDAdapter:
                 self._sends.pop(key, None)
         return self.normalize(raw, delivery="sent")
 
+    @staticmethod
+    def media_content(item: dict) -> dict:
+        kind = item["kind"]
+        nested = {"@type": "inputFileLocal", "path": item["path"]}
+        fields = {
+            "document": ("Document", "document", {"document": nested, "thumbnail": None,
+                                                  "disable_content_type_detection": True}),
+            "photo": ("Photo", "photo", {"photo": nested, "thumbnail": None, "video": None,
+                      "added_sticker_file_ids": [], "width": 0, "height": 0}),
+            "video": ("Video", "video", {"video": nested, "thumbnail": None, "cover": None,
+                      "start_timestamp": 0, "added_sticker_file_ids": [], "duration": 0,
+                      "width": 0, "height": 0, "supports_streaming": False}),
+            "audio": ("Audio", "audio", {"audio": nested, "album_cover_thumbnail": None,
+                      "duration": 0, "title": "", "performer": ""}),
+            "voice": ("VoiceNote", "voice_note", {"voice_note": nested, "duration": 0, "waveform": ""}),
+        }
+        name, field, values = fields[kind]
+        content = {"@type": f"inputMessage{name}", field: {"@type": f"input{name}", **values},
+                   "caption": {"@type": "formattedText", "text": item.get("caption", ""), "entities": []}}
+        if kind in {"photo", "video", "voice"}:
+            content["self_destruct_type"] = None
+        if kind in {"photo", "video"}:
+            content.update(show_caption_above_media=False, has_spoiler=False)
+        return content
+
+    async def send_media(self, chat_id: str, items: list[dict], reply_to=None, topic_id=None) -> list[Message]:
+        validate_items(items)
+        album = len(items) > 1
+        query = {"@type": "sendMessageAlbum" if album else "sendMessage", "chat_id": int(chat_id),
+                 "topic_id": {"@type": "messageTopicForum", "forum_topic_id": int(topic_id)} if topic_id else None,
+                 "reply_to": {"@type": "inputMessageReplyToMessage", "message_id": int(reply_to)} if reply_to else None,
+                 "options": {"@type": "messageSendOptions", "paid_message_star_count": 0, "allow_paid_broadcast": False}}
+        contents = [self.media_content(item) for item in items]
+        if album:
+            query["input_message_contents"] = contents
+        else:
+            query.update(input_message_content=contents[0], reply_markup=None)
+        raw = await self.request(query)
+        messages = raw.get("messages", []) if album else [raw]
+        if len(messages) != len(items) or any(not message for message in messages):
+            raise TelegramError("OUTCOME_UNKNOWN", "Telegram upload outcome is incomplete; inspect history before retrying.")
+        outcomes = await asyncio.gather(*(self._finalize_send(message) for message in messages), return_exceptions=True)
+        errors = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+        if errors:
+            if len(errors) == len(outcomes) and all(isinstance(error, TelegramError) and error.code == "SEND_FAILED" for error in errors):
+                raise TelegramError("SEND_FAILED", "Telegram reported that the attachments were not sent.")
+            raise TelegramError("OUTCOME_UNKNOWN", "Attachment delivery is partly unconfirmed; inspect history before retrying.")
+        return outcomes
+
     async def edit(self, chat_id: str, message_id: str, text: str) -> Message:
         raw = await self.request({"@type": "editMessageText", "chat_id": int(chat_id),
             "message_id": int(message_id), "reply_markup": None, "input_message_content": self.text_content(text)})
@@ -236,6 +292,111 @@ class TDAdapter:
                             "message_ids": [int(message_id)], "source": None, "force_read": True})
         return {"profile_id": self.profile.id, "mode": "user", "chat_id": chat_id,
                 "message_id": message_id, "read": True}
+
+    async def topics(self, chat_id: str, limit: int, cursor: str | None) -> Page:
+        scope = [self.profile.id, "topics", chat_id, ""]
+        date, message_id, topic_id = decode_cursor(cursor, scope, [0, 0, 0])
+        raw = await self.request({"@type": "getForumTopics", "chat_id": int(chat_id), "query": "",
+            "offset_date": date, "offset_message_id": message_id, "offset_forum_topic_id": topic_id, "limit": limit})
+        next_value = [raw.get("next_offset_date", 0), raw.get("next_offset_message_id", 0),
+                      raw.get("next_offset_forum_topic_id", 0)]
+        items = [{"profile_id": self.profile.id, "mode": "user", "chat_id": chat_id,
+                  "topic_id": str(t["info"]["forum_topic_id"]), "name": t["info"]["name"],
+                  "is_closed": t["info"].get("is_closed", False), "unread_count": t.get("unread_count", 0),
+                  "last_message_id": str(t["last_message"]["id"]) if t.get("last_message") else None}
+                 for t in raw.get("topics", [])]
+        return Page(items=items, next_cursor=encode_cursor(scope, next_value) if any(next_value) else None,
+                    warnings=["Topic order can change between pages."])
+
+    async def thread_target(self, chat_id: str) -> str:
+        raw = await self.request({"@type": "getChat", "chat_id": int(chat_id)})
+        kind = raw["type"]
+        if kind["@type"] == "chatTypeSupergroup" and kind.get("is_channel"):
+            info = await self.request({"@type": "getSupergroupFullInfo", "supergroup_id": kind["supergroup_id"]})
+            if info.get("linked_chat_id"):
+                return str(info["linked_chat_id"])
+        return chat_id
+
+    async def thread(self, chat_id: str, message_id: str, limit: int, cursor: str | None) -> Page:
+        scope = [self.profile.id, "thread", chat_id, message_id]
+        start = decode_cursor(cursor, scope, 0)
+        raw = await self.request({"@type": "getMessageThreadHistory", "chat_id": int(chat_id),
+            "message_id": int(message_id), "from_message_id": start, "offset": 0, "limit": min(limit + 1, 100)})
+        messages = [m for m in raw.get("messages", []) if m["id"] != start][:limit]
+        return Page(items=[self.normalize(m).model_dump() for m in messages],
+            next_cursor=encode_cursor(scope, messages[-1]["id"]) if messages else None,
+            incomplete=not bool(messages), warnings=["An empty thread page may mean history is exhausted or still loading."])
+
+    async def message_link(self, chat_id: str, message_id: str) -> dict:
+        raw = await self.request({"@type": "getMessageLink", "chat_id": int(chat_id),
+            "message_id": int(message_id), "media_timestamp": 0, "checklist_task_id": 0,
+            "poll_option_id": "", "for_album": False, "in_message_thread": False})
+        return {"url": raw["link"], "is_public": raw.get("is_public", False)}
+
+    async def resolve(self, reference: str) -> list[Chat]:
+        raw = await self.request({"@type": "searchPublicChat", "username": reference.removeprefix("@")})
+        return [Chat(profile_id=self.profile.id, mode="user", chat_id=str(raw["id"]),
+                     title=raw["title"], type=raw["type"]["@type"].removeprefix("chatType").lower())]
+
+    async def members(self, chat_id: str, query: str, limit: int) -> Page:
+        raw = await self.request({"@type": "searchChatMembers", "chat_id": int(chat_id),
+                                  "query": query, "limit": limit, "filter": None})
+        items = []
+        for member in raw.get("members", []):
+            sender = member["member_id"]
+            items.append({"member_id": str(sender.get("user_id", sender.get("chat_id"))),
+                          "member_type": sender["@type"], "status": member["status"]["@type"]})
+        return Page(items=items, incomplete=raw.get("total_count", len(items)) > len(items),
+                    warnings=["Telegram member search may return only a subset; this is not a full member export."])
+
+    async def reaction(self, chat_id: str, message_id: str, emoji: str | None):
+        raw = await self.request({"@type": "getMessage", "chat_id": int(chat_id), "message_id": int(message_id)})
+        reactions = (raw.get("interaction_info") or {}).get("reactions") or {}
+        requested = {"@type": "reactionTypeEmoji", "emoji": emoji} if emoji is not None else None
+        if requested is not None:
+            await self.request({"@type": "addMessageReaction", "chat_id": int(chat_id),
+                "message_id": int(message_id), "reaction_type": requested,
+                "is_big": False, "update_recent_reactions": False})
+        for reaction in reactions.get("reactions", []):
+            kind = reaction.get("type", {})
+            if (reaction.get("is_chosen") and kind != requested
+                    and kind.get("@type") in {"reactionTypeEmoji", "reactionTypeCustomEmoji"}):
+                await self.request({"@type": "removeMessageReaction", "chat_id": int(chat_id),
+                                    "message_id": int(message_id), "reaction_type": kind})
+
+    async def forward(self, chat_id: str, source_chat_id: str, message_id: str, topic_id=None) -> Message:
+        raw = await self.request({"@type": "forwardMessages", "chat_id": int(chat_id),
+            "topic_id": {"@type": "messageTopicForum", "forum_topic_id": int(topic_id)} if topic_id else None,
+            "from_chat_id": int(source_chat_id), "message_ids": [int(message_id)],
+            "options": {"@type": "messageSendOptions", "paid_message_star_count": 0, "allow_paid_broadcast": False},
+            "send_copy": False, "remove_caption": False})
+        messages = raw.get("messages", [])
+        if len(messages) != 1 or not messages[0]:
+            raise TelegramError("OUTCOME_UNKNOWN", "Forwarding outcome is incomplete; inspect Telegram before retrying.")
+        return await self._finalize_send(messages[0])
+
+    async def pin(self, chat_id: str, message_id: str, unpin=False):
+        query = {"@type": "unpinChatMessage" if unpin else "pinChatMessage", "chat_id": int(chat_id),
+                 "message_id": int(message_id)}
+        if not unpin:
+            query.update(disable_notification=True, only_for_self=False)
+        await self.request(query)
+
+    async def poll(self, chat_id: str, question: str, options: list[str], is_anonymous=True, topic_id=None) -> Message:
+        def formatted(text):
+            return {"@type": "formattedText", "text": text, "entities": []}
+        content = {"@type": "inputMessagePoll", "question": formatted(question),
+            "options": [{"@type": "inputPollOption", "text": formatted(text), "media": None} for text in options],
+            "description": formatted(""), "media": None, "is_anonymous": is_anonymous,
+            "allows_multiple_answers": False, "allows_revoting": True, "members_only": False,
+            "country_codes": [], "shuffle_options": False, "hide_results_until_closes": False,
+            "type": {"@type": "inputPollTypeRegular", "allow_adding_options": False},
+            "open_period": 0, "close_date": 0, "is_closed": False}
+        raw = await self.request({"@type": "sendMessage", "chat_id": int(chat_id),
+            "topic_id": {"@type": "messageTopicForum", "forum_topic_id": int(topic_id)} if topic_id else None,
+            "reply_to": None, "reply_markup": None, "input_message_content": content,
+            "options": {"@type": "messageSendOptions", "paid_message_star_count": 0, "allow_paid_broadcast": False}})
+        return await self._finalize_send(raw)
 
     async def close(self) -> None:
         if self.client:

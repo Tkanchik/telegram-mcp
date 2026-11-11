@@ -1,0 +1,41 @@
+[graphify] MultiDiGraph edge-collapse diagnostic
+input: <in-memory>
+input_stage: provided JSON (normal graph.json is post-build)
+effective_directed: <direct-call>
+nodes: 653
+unverified_code_nodes: 0
+raw_edges: 2043
+valid_candidate_edges: 1845
+missing_endpoint_edges: 0
+dangling_endpoint_edges: 198
+external_reference_edges: 0
+self_loop_edges: 3
+exact_duplicate_edges: 0
+directed_unique_endpoint_pairs: 1771
+directed_same_endpoint_collapsed_edges: 74
+undirected_unique_endpoint_pairs: 1771
+undirected_same_endpoint_collapsed_edges: 74
+same_endpoint_group_count: 74
+relation_variant_groups: 70
+source_file_variant_groups: 0
+source_location_variant_groups: 0
+context_variant_groups: 4
+post_build_graph_type: Graph
+post_build_edges: 1966
+producer_suppression_sites: 12
+producer_suppression_examples:
+  - L1886 seen_ids arity=unknown
+  - L2581 seen_ids arity=unknown
+  - L2583 seen_doc_refs arity=unknown
+  - L3250 seen_ids arity=unknown
+  - L3397 seen_ids arity=unknown
+  - L4811 seen_keys arity=unknown
+  - L4997 seen_keys arity=unknown
+  - L8958 seen_ids arity=unknown
+examples:
+  - src_telegram_mcp_adapters_tdlib_tdadapter_poll -> src_telegram_mcp_adapters_tdlib_tdadapter_poll_formatted edges=2 relations=['calls', 'contains'] locations=['L386', 'L388'] contexts=['', 'call']
+  - src_telegram_mcp_auth_td_parameters -> src_telegram_mcp_config_config edges=2 relations=['references', 'uses'] locations=['L8'] contexts=['', 'parameter_type']
+  - src_telegram_mcp_auth_td_parameters -> src_telegram_mcp_config_profile edges=2 relations=['references', 'uses'] locations=['L8'] contexts=['', 'parameter_type']
+  - src_telegram_mcp_auth_terminal_login -> src_telegram_mcp_config_config edges=2 relations=['references', 'uses'] locations=['L70'] contexts=['', 'parameter_type']
+  - src_telegram_mcp_auth_terminal_login -> src_telegram_mcp_config_profile edges=2 relations=['references', 'uses'] locations=['L70'] contexts=['', 'parameter_type']
+note: normal graph.json is post-build; raw producer loss must be measured earlier.
