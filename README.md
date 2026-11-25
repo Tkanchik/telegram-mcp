@@ -48,11 +48,17 @@ bash scripts/build-tdlib.sh
 .venv/bin/telegram-mcp --config config.local.toml serve --daemon
 ```
 
-Пример регистрации в Codex:
+Пример конфигурации для любого MCP-клиента (`stdio`):
 
-```bash
-codex mcp add telegram-local -- /absolute/path/telegram-mcp/.venv/bin/telegram-mcp \
-  --config /absolute/path/telegram-mcp/config.local.toml serve
+```json
+{
+  "mcpServers": {
+    "telegram-local": {
+      "command": "/absolute/path/telegram-mcp/.venv/bin/telegram-mcp",
+      "args": ["--config", "/absolute/path/telegram-mcp/config.local.toml", "serve"]
+    }
+  }
+}
 ```
 
 Если запущен `serve --daemon`, все последующие вызовы `serve` автоматически подключаются к нему без конфликта блокировок TDLib.
