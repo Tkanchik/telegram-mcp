@@ -99,6 +99,14 @@ class WaitSettledInput(ChatInput):
     limit: int = Field(default=20, ge=1, le=50)
 
 
+class StyleProfileInput(ChatInput):
+    limit: int = Field(default=100, ge=10, le=300, description="Maximum recent messages to scan from this chat.")
+    burst_gap_seconds: float = Field(default=45.0, ge=5.0, le=300.0,
+                                     description="Max seconds between consecutive user messages to group into one burst.")
+    include_mcp_messages: bool = Field(default=False,
+                                       description="Include outgoing messages sent via MCP; defaults to false to profile only human messages.")
+
+
 class StickersRecentInput(ProfileInput):
     limit: int = Field(default=50, ge=1, le=100)
 
@@ -171,6 +179,12 @@ def register_extensions(server, service, invoke, read, preview, write):
         return await invoke(service.wait_settled, params.profile_id, params.chat_id,
                             params.after_message_id, params.settle_seconds, params.timeout_seconds,
                             params.include_outgoing, params.limit)
+
+    @server.tool(annotations=read)
+    async def telegram_style_profile(params: StyleProfileInput) -> dict[str, Any]:
+        """Analyze the user's real sending habits in an allowed chat (bursts, message length, short openers, casing, punctuation, stickers) without marking read. Excludes sent_by_mcp replies by default."""
+        return await invoke(service.style_profile, params.profile_id, params.chat_id,
+                            params.limit, params.burst_gap_seconds, params.include_mcp_messages)
 
     @server.tool(annotations=read)
     async def telegram_folders_list(params: ProfileInput) -> dict[str, Any]:

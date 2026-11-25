@@ -17,6 +17,7 @@ from .media import copy_cached_file, destination_file
 from .models import Chat, Message, Page
 from .navigation import NavigationService, parse_schedule_date
 from .store import Store
+from .style import analyze_sending_style
 from .workflows import WorkflowService
 
 
@@ -228,6 +229,62 @@ class Service(WorkflowService, NavigationService):
             page = await self.adapter(profile_id).messages(chat_id, limit, cursor)
         self._annotate_messages(profile_id, page.items)
         return page
+
+    async def style_profile(self, profile_id: str, chat_id: str, limit: int = 100,
+                            burst_gap_seconds: float = 45.0, include_mcp_messages: bool = False) -> dict:
+        profile = self.profile(profile_id)
+        profile.require(chat_id, "read")
+        if type(limit) is not int or not 10 <= limit <= 300:
+            raise TelegramError("INVALID_INPUT", "limit must be between 10 and 300.")
+        if not 5.0 <= burst_gap_seconds <= 300.0:
+            raise TelegramError("INVALID_INPUT", "burst_gap_seconds must be between 5 and 300.")
+
+        collected: dict[str, dict] = {}
+        ordered_fallback: list[dict] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        warnings: list[str] = []
+        incomplete = False
+
+        for _ in range(10):
+            remaining = limit - (len(collected) + len(ordered_fallback))
+            if remaining <= 0:
+                break
+            page = await self.messages(profile_id, chat_id, min(50, remaining), cursor)
+            for warning in page.warnings:
+                if warning not in warnings:
+                    warnings.append(warning)
+            if page.incomplete:
+                incomplete = True
+            added = 0
+            for item in page.items:
+                mid = item.get("message_id")
+                if mid:
+                    if mid not in collected:
+                        collected[mid] = item
+                        added += 1
+                else:
+                    ordered_fallback.append(item)
+                    added += 1
+            if not page.next_cursor or page.incomplete or added == 0 or page.next_cursor in seen_cursors:
+                break
+            seen_cursors.add(page.next_cursor)
+            cursor = page.next_cursor
+
+        all_messages = [*collected.values(), *ordered_fallback]
+        analysis = analyze_sending_style(
+            all_messages,
+            burst_gap_seconds=burst_gap_seconds,
+            include_mcp_messages=include_mcp_messages,
+        )
+        return {
+            "profile_id": profile_id,
+            "mode": profile.mode,
+            "chat_id": chat_id,
+            **analysis,
+            "incomplete": incomplete,
+            "warnings": warnings,
+        }
 
     def _bot_search(self, profile_id, query, chat_ids, limit, cursor):
         scope = [profile_id, "bot_index", query, chat_ids]
