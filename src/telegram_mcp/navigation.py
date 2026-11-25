@@ -70,6 +70,15 @@ class NavigationService:
         return {'profile_id': profile_id, 'mode': profile.mode,
                 'items': await self.adapter(profile_id).recent_stickers(limit)}
 
+    async def search_stickers(self, profile_id, query, limit=20, chat_id=None):
+        profile = self._navigation_profile(profile_id, chat_id=chat_id, limit=limit)
+        if not isinstance(query, str) or not query.strip() or len(query) > 64:
+            raise TelegramError('INVALID_INPUT', 'Provide a sticker emoji or short search query.')
+        if profile.mode == 'bot':
+            raise TelegramError('UNSUPPORTED_BY_MODE', 'Bot API cannot search personal stickers by emoji.')
+        return {'profile_id': profile_id, 'mode': profile.mode,
+                'items': await self.adapter(profile_id).search_stickers(query.strip(), limit, chat_id)}
+
     async def sticker_sets(self, profile_id):
         profile = self.profile(profile_id)
         if profile.mode == 'bot':
@@ -164,7 +173,7 @@ class NavigationService:
         if operation == 'forward':
             profile.require(details['source_chat_id'], 'read')
 
-    async def action_preview(self, profile_id, chat_id, operation, details):
+    async def action_preview(self, profile_id, chat_id, operation, details, *, auto_commit=False):
         allowed = {
             'reaction': {'message_id', 'emoji'},
             'forward': {'source_chat_id', 'message_id', 'topic_id', 'schedule_date'},
@@ -223,13 +232,18 @@ class NavigationService:
         if operation == 'poll_vote' and profile.mode == 'bot':
             raise TelegramError('UNSUPPORTED_BY_MODE', 'Bots cannot vote in polls.')
         self.require_action_permissions(profile, chat_id, operation, details)
+        if auto_commit:
+            profile.require(chat_id, 'auto_commit')
         if operation == 'forward':
             await self.message(profile_id, details['source_chat_id'], details['message_id'])
         if operation == 'poll_vote':
             await self.message(profile_id, chat_id, details['message_id'])
         chat = await self.adapter(profile_id).chat(chat_id)
-        return self.store.preview({'profile_id': profile_id, 'mode': profile.mode, 'chat_id': chat_id,
+        result = self.store.preview({'profile_id': profile_id, 'mode': profile.mode, 'chat_id': chat_id,
             'chat_title': chat.title, 'operation': operation, **details}, self.config.preview_ttl)
+        if auto_commit:
+            return await self.commit(result['preview_id'], f"auto:{result['preview_id']}")
+        return result
 
     async def execute_action(self, payload):
         operation, chat_id = payload['operation'], payload['chat_id']

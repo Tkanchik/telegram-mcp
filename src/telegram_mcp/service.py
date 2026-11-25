@@ -68,6 +68,7 @@ class Service(WorkflowService, NavigationService):
             "download_chats": p.download_chats,
             "mark_read_chats": p.mark_read_chats,
             "react_chats": p.react_chats,
+            "auto_commit_chats": p.auto_commit_chats,
             "connection": "started" if p.id in self.adapters else "not_started"}
             for p in self.profiles.values()]}
 
@@ -77,7 +78,8 @@ class Service(WorkflowService, NavigationService):
         return {"profile_id": profile_id, "mode": profile.mode, "authorized": status["authorized"],
                 "read_chats": profile.read_chats, "send_chats": profile.send_chats,
                 "manage_chats": profile.manage_chats, "download_chats": profile.download_chats,
-                "mark_read_chats": profile.mark_read_chats, "react_chats": profile.react_chats}
+                "mark_read_chats": profile.mark_read_chats, "react_chats": profile.react_chats,
+                "auto_commit_chats": profile.auto_commit_chats}
 
     async def attachment_info(self, profile_id: str, chat_id: str, message_id: str,
                               attachment_index: int = 0) -> dict:
@@ -343,9 +345,11 @@ class Service(WorkflowService, NavigationService):
     async def preview(self, profile_id: str, chat_id: str, operation: str,
                       text: str | None, message_id: str | None, topic_id: str | None = None,
                       *, parse_mode: str = "plain", quote_text: str | None = None,
-                      schedule_date: int | str | None = None) -> dict:
+                      schedule_date: int | str | None = None, auto_commit: bool = False) -> dict:
         profile = self.profile(profile_id)
         self._require_operation(profile, chat_id, operation)
+        if auto_commit:
+            profile.require(chat_id, "auto_commit")
         if parse_mode not in {"plain", "markdown", "html"}:
             raise TelegramError("INVALID_INPUT", "parse_mode must be plain, markdown or html.")
         if parse_mode != "plain" and operation not in {"send", "edit"}:
@@ -382,7 +386,10 @@ class Service(WorkflowService, NavigationService):
             payload["quote_text"] = quote_text
         if parsed_schedule is not None:
             payload["schedule_date"] = parsed_schedule
-        return self.store.preview(payload, self.config.preview_ttl)
+        result = self.store.preview(payload, self.config.preview_ttl)
+        if auto_commit:
+            return await self.commit(result["preview_id"], f"auto:{result['preview_id']}")
+        return result
 
     async def commit(self, preview_id: str, idempotency_key: str) -> dict:
         saved = self.store.operation(idempotency_key, preview_id)

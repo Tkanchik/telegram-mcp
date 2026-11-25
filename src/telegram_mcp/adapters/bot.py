@@ -41,7 +41,7 @@ class BotAdapter:
             attachment = attachment[-1] if attachment else None
         attachments = []
         if isinstance(attachment, dict):
-            attachments = [{k: attachment[k] for k in ["file_id", "file_size", "file_name", "mime_type"]
+            attachments = [{k: attachment[k] for k in ["file_id", "file_size", "file_name", "mime_type", "emoji", "set_name"]
                             if k in attachment}]
         return Message(
             profile_id=self.profile.id, mode="bot", chat_id=str(raw["chat"]["id"]),
@@ -263,6 +263,9 @@ class BotAdapter:
 
     async def recent_stickers(self, limit: int = 50) -> list[dict]:
         raise TelegramError("UNSUPPORTED_BY_MODE", "Bot API cannot list personal recent stickers.")
+
+    async def search_stickers(self, query: str, limit: int = 20, chat_id: str | None = None) -> list[dict]:
+        raise TelegramError("UNSUPPORTED_BY_MODE", "Bot API cannot search personal stickers by emoji.")
 
     async def sticker_sets(self) -> list[dict]:
         raise TelegramError("UNSUPPORTED_BY_MODE", "Bot API cannot list installed sticker sets.")

@@ -58,6 +58,7 @@ class PreviewInput(ChatInput):
     parse_mode: Literal["plain", "markdown", "html"] = Field(default="plain", description="Formatting mode for send/edit.")
     quote_text: str | None = Field(default=None, max_length=1024, description="Optional exact quote substring when replying.")
     schedule_date: int | str | None = Field(default=None, description="Optional future Unix timestamp or ISO-8601 UTC string (send, personal only).")
+    auto_commit: bool = Field(default=False, description="Immediately commit if chat_id is in profile auto_commit_chats.")
 
     @field_validator("text")
     @classmethod
@@ -184,6 +185,8 @@ def build_server(service: Service, *, own_service: bool = True) -> MCPServer:
             kwargs["quote_text"] = params.quote_text
         if params.schedule_date is not None:
             kwargs["schedule_date"] = params.schedule_date
+        if params.auto_commit:
+            kwargs["auto_commit"] = True
         return await invoke(service.preview, params.profile_id, params.chat_id, params.operation,
                             params.text, params.message_id, params.topic_id, **kwargs)
 
@@ -230,7 +233,10 @@ def build_server(service: Service, *, own_service: bool = True) -> MCPServer:
                 "telegram_wait_settled. Keep replies natural, avoid repetitive paraphrases followed by questions, and "
                 "ask a question only when it serves the conversation. Do not invent personal experiences or preferences. "
                 "Use telegram_read_mark when explicitly asked to mark read, and optionally telegram_send_typing before sending. "
-                "Prepare a send preview, show the exact recipient and text, and wait for user authorization to commit.")
+                "Split multi-part thoughts into 2-3 short messages instead of one long wall of text, and avoid Markdown lists in casual chats. "
+                "Use telegram_reaction_set instead of filler confirmations when an emoji fits, and use telegram_stickers_recent or "
+                "telegram_stickers_search with telegram_sticker_send sparingly when a sticker fits the tone. "
+                "Prepare a send preview, show the exact recipient and text, and wait for user authorization to commit unless auto_commit_chats applies.")
 
     @server.prompt()
     def telegram_summarize_chat(profile_id: str, chat_id: str) -> str:

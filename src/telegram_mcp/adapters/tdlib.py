@@ -108,8 +108,10 @@ class TDAdapter:
             media = media.get(inner, {}) if isinstance(media, dict) else {}
         if isinstance(media, dict) and "id" in media:
             attachments = [{"file_id": str(media["id"]), "file_size": media.get("size", 0)}]
-            attachments[0].update({key: metadata[key] for key in ("file_name", "mime_type")
+            attachments[0].update({key: metadata[key] for key in ("file_name", "mime_type", "emoji")
                                    if key in metadata})
+            if kind == "Sticker" and "set_id" in metadata:
+                attachments[0]["set_id"] = str(metadata["set_id"])
         return Message(
             profile_id=self.profile.id, mode="user", chat_id=str(raw["chat_id"]),
             message_id=str(raw["id"]), text=text.get("text", "") if isinstance(text, dict) else "",
@@ -545,6 +547,16 @@ class TDAdapter:
 
     async def recent_stickers(self, limit: int = 50) -> list[dict]:
         raw = await self.request({"@type": "getRecentStickers", "is_attached": False})
+        return [self._normalize_sticker(s) for s in raw.get("stickers", [])[:limit]]
+
+    async def search_stickers(self, query: str, limit: int = 20, chat_id: str | None = None) -> list[dict]:
+        raw = await self.request({
+            "@type": "getStickers",
+            "sticker_type": {"@type": "stickerTypeRegular"},
+            "query": query,
+            "limit": limit,
+            "chat_id": int(chat_id) if chat_id else 0,
+        })
         return [self._normalize_sticker(s) for s in raw.get("stickers", [])[:limit]]
 
     async def sticker_sets(self) -> list[dict]:

@@ -45,6 +45,7 @@ class ThreadInput(MessagesInput):
 
 class ReactionInput(MessageInput):
     emoji: str | None = Field(max_length=16, description="Ordinary emoji; null clears chosen non-paid reactions.")
+    auto_commit: bool = Field(default=False, description="Immediately commit if chat_id is in profile auto_commit_chats.")
 
 
 class ForwardInput(MessageInput):
@@ -102,6 +103,12 @@ class StickersRecentInput(ProfileInput):
     limit: int = Field(default=50, ge=1, le=100)
 
 
+class StickersSearchInput(ProfileInput):
+    query: str = Field(min_length=1, max_length=64, description="Emoji or keyword to match stickers.")
+    limit: int = Field(default=20, ge=1, le=100)
+    chat_id: ChatId | None = None
+
+
 class StickerSetInput(ProfileInput):
     set_id: str = Field(pattern=r"^[1-9]\d{0,19}$")
 
@@ -112,6 +119,7 @@ class StickerSendInput(ChatInput):
     message_id: MessageId | None = None
     topic_id: MessageId | None = None
     schedule_date: int | str | None = None
+    auto_commit: bool = Field(default=False, description="Immediately commit if chat_id is in profile auto_commit_chats.")
 
 
 class WatchCreateInput(ChatInput):
@@ -205,6 +213,11 @@ def register_extensions(server, service, invoke, read, preview, write):
         return await invoke(service.recent_stickers, params.profile_id, params.limit)
 
     @server.tool(annotations=read)
+    async def telegram_stickers_search(params: StickersSearchInput) -> dict[str, Any]:
+        """Search regular stickers by emoji or query for a personal profile."""
+        return await invoke(service.search_stickers, params.profile_id, params.query, params.limit, params.chat_id)
+
+    @server.tool(annotations=read)
     async def telegram_sticker_sets_list(params: ProfileInput) -> dict[str, Any]:
         """List installed regular sticker sets for a personal profile."""
         return await invoke(service.sticker_sets, params.profile_id)
@@ -221,13 +234,15 @@ def register_extensions(server, service, invoke, read, preview, write):
                    "message_id": params.message_id, "topic_id": params.topic_id}
         if params.schedule_date is not None:
             details["schedule_date"] = params.schedule_date
-        return await invoke(service.action_preview, params.profile_id, params.chat_id, "sticker", details)
+        kwargs = {"auto_commit": True} if params.auto_commit else {}
+        return await invoke(service.action_preview, params.profile_id, params.chat_id, "sticker", details, **kwargs)
 
     @server.tool(annotations=preview)
     async def telegram_reaction_set(params: ReactionInput) -> dict[str, Any]:
         """Prepare an ordinary reaction or non-paid reaction removal. Requires read+react scopes. Execute with telegram_send_commit."""
+        kwargs = {"auto_commit": True} if params.auto_commit else {}
         return await invoke(service.action_preview, params.profile_id, params.chat_id, "reaction",
-                            {"message_id": params.message_id, "emoji": params.emoji})
+                            {"message_id": params.message_id, "emoji": params.emoji}, **kwargs)
 
     @server.tool(annotations=preview)
     async def telegram_message_forward(params: ForwardInput) -> dict[str, Any]:

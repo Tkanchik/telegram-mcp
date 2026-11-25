@@ -20,6 +20,7 @@ manage_chats = []
 download_chats = [] # Download also requires read_chats for the same chat.
 mark_read_chats = [] # Explicit mark-read requires read_chats too; no automatic read receipts.
 react_chats = [] # Ordinary reactions require read_chats too; paid reactions are never requested.
+auto_commit_chats = [] # Trusted chats where auto_commit=true may send without a separate commit step.
 api_id_env = "TELEGRAM_API_ID"
 api_hash_env = "TELEGRAM_API_HASH"
 database_key_env = "TELEGRAM_DATABASE_KEY"
