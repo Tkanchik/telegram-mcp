@@ -19,7 +19,9 @@ def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="Local Telegram MCP server")
     result.add_argument("--config", type=Path, required=True, help="Path to the TOML configuration")
     commands = result.add_subparsers(dest="command", required=True)
-    commands.add_parser("serve", help="Serve MCP over stdio")
+    serve = commands.add_parser("serve", help="Serve MCP over stdio or run a shared Unix-socket daemon")
+    serve.add_argument("--daemon", action="store_true", help="Run a persistent shared daemon over a Unix socket")
+    serve.add_argument("--socket", type=Path, default=None, help="Override the Unix socket path for daemon/client")
     commands.add_parser("doctor", help="Check configuration without contacting Telegram")
     status = commands.add_parser("status", help="Check profile authorization without reading chats or sending messages")
     status.add_argument("--profile", required=True)
@@ -113,9 +115,13 @@ def main(argv=None) -> int:
             finally:
                 store.close()
         elif args.command == "serve":
+            from .daemon import run_daemon, try_proxy_stdio
             from .server import build_server
             from .service import Service
-            build_server(Service(config)).run(transport="stdio")
+            if args.daemon:
+                asyncio.run(run_daemon(config, args.socket))
+            elif not asyncio.run(try_proxy_stdio(config, args.socket)):
+                build_server(Service(config)).run(transport="stdio")
         else:
             asyncio.run(run_interactive(config, args))
         return 0

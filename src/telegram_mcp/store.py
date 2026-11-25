@@ -58,6 +58,14 @@ class Store:
             CREATE TABLE IF NOT EXISTS chats (
                 profile_id TEXT NOT NULL, chat_id TEXT NOT NULL, body TEXT NOT NULL,
                 PRIMARY KEY (profile_id, chat_id));
+            CREATE TABLE IF NOT EXISTS mcp_messages (
+                profile_id TEXT NOT NULL, chat_id TEXT NOT NULL, message_id TEXT NOT NULL,
+                created REAL NOT NULL, PRIMARY KEY (profile_id, chat_id, message_id));
+            CREATE TABLE IF NOT EXISTS transcripts (
+                profile_id TEXT NOT NULL, chat_id TEXT NOT NULL, message_id TEXT NOT NULL,
+                attachment_index INTEGER NOT NULL, language TEXT NOT NULL,
+                body TEXT NOT NULL, created REAL NOT NULL,
+                PRIMARY KEY (profile_id, chat_id, message_id, attachment_index, language));
             CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         """)
 
@@ -73,7 +81,7 @@ class Store:
         now = time.time()
         self.db.execute("DELETE FROM previews WHERE expires < ?", (now,))
         cutoff = now - retention_days * 86400
-        for table in ("events", "messages"):
+        for table in ("events", "messages", "transcripts"):
             self.db.execute(f"DELETE FROM {table} WHERE created < ?", (cutoff,))
 
     def preview(self, payload: dict, ttl: int) -> dict:
@@ -186,3 +194,38 @@ class Store:
 
     def set_offset(self, profile_id: str, value: int) -> None:
         self.db.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (f"bot:{profile_id}", str(value)))
+
+    def mark_sent_by_mcp(self, profile_id: str, chat_id: str, message_ids: list[str]) -> None:
+        now = time.time()
+        for message_id in message_ids:
+            if message_id:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO mcp_messages VALUES (?,?,?,?)",
+                    (profile_id, chat_id, str(message_id), now),
+                )
+
+    def sent_by_mcp_ids(self, profile_id: str, chat_id: str, message_ids: list[str]) -> set[str]:
+        unique = [str(m) for m in dict.fromkeys(message_ids) if m]
+        if not unique:
+            return set()
+        placeholders = ",".join("?" for _ in unique)
+        rows = self.db.execute(
+            f"SELECT message_id FROM mcp_messages WHERE profile_id=? AND chat_id=? AND message_id IN ({placeholders})",
+            [profile_id, chat_id, *unique],
+        )
+        return {row[0] for row in rows}
+
+    def get_transcript(self, profile_id: str, chat_id: str, message_id: str,
+                       attachment_index: int, language: str) -> dict | None:
+        row = self.db.execute(
+            "SELECT body FROM transcripts WHERE profile_id=? AND chat_id=? AND message_id=? AND attachment_index=? AND language=?",
+            (profile_id, chat_id, message_id, attachment_index, language),
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def put_transcript(self, profile_id: str, chat_id: str, message_id: str,
+                       attachment_index: int, language: str, body: dict) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?,?)",
+            (profile_id, chat_id, message_id, attachment_index, language, json.dumps(body), time.time()),
+        )

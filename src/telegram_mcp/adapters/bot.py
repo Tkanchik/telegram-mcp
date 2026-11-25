@@ -68,26 +68,46 @@ class BotAdapter:
                 raise
             return {"authorized": False}
 
-    async def send_text(self, chat_id: str, text: str, reply_to: str | None, topic_id: str | None = None) -> Message:
-        data = {"chat_id": chat_id, "text": text, "link_preview_options": {"is_disabled": True}}
+    @staticmethod
+    def _bot_parse_mode(parse_mode: str) -> str | None:
+        return {"plain": None, "markdown": "MarkdownV2", "html": "HTML"}[parse_mode]
+
+    async def send_text(self, chat_id: str, text: str, reply_to: str | None, topic_id: str | None = None,
+                        *, parse_mode: str = "plain", quote_text: str | None = None,
+                        schedule_date: int | None = None) -> Message:
+        if schedule_date is not None:
+            raise TelegramError("UNSUPPORTED_BY_MODE", "Scheduled messages require a personal TDLib profile.")
+        data: dict = {"chat_id": chat_id, "text": text, "link_preview_options": {"is_disabled": True}}
+        if mode := self._bot_parse_mode(parse_mode):
+            data["parse_mode"] = mode
         if reply_to:
-            data["reply_parameters"] = {"message_id": int(reply_to), "allow_sending_without_reply": False}
+            reply_params: dict = {"message_id": int(reply_to), "allow_sending_without_reply": False}
+            if quote_text:
+                reply_params["quote"] = quote_text
+            data["reply_parameters"] = reply_params
         if topic_id:
             data["message_thread_id"] = int(topic_id)
         return self.normalize(await self.call("sendMessage", data), delivery="sent")
 
-    async def send_media(self, chat_id: str, items: list[dict], reply_to=None, topic_id=None) -> list[Message]:
+    async def send_media(self, chat_id: str, items: list[dict], reply_to=None, topic_id=None,
+                         *, parse_mode: str = "plain", quote_text: str | None = None,
+                         schedule_date: int | None = None) -> list[Message]:
+        if schedule_date is not None:
+            raise TelegramError("UNSUPPORTED_BY_MODE", "Scheduled messages require a personal TDLib profile.")
         validate_items(items)
-        data = {"chat_id": chat_id}
+        data: dict = {"chat_id": chat_id}
         if reply_to:
-            data["reply_parameters"] = json.dumps({"message_id": int(reply_to),
-                                                    "allow_sending_without_reply": False})
+            reply_params: dict = {"message_id": int(reply_to), "allow_sending_without_reply": False}
+            if quote_text:
+                reply_params["quote"] = quote_text
+            data["reply_parameters"] = json.dumps(reply_params)
         if topic_id:
             data["message_thread_id"] = str(int(topic_id))
         album = len(items) > 1
         methods = {"photo": "sendPhoto", "video": "sendVideo", "audio": "sendAudio",
                    "voice": "sendVoice", "document": "sendDocument"}
         method = "sendMediaGroup" if album else methods[items[0]["kind"]]
+        bot_mode = self._bot_parse_mode(parse_mode)
         token = self.profile.secret("bot_token")
         try:
             with ExitStack() as stack:
@@ -98,8 +118,10 @@ class BotAdapter:
                     stream = stack.enter_context(open(item["path"], "rb"))  # noqa: ASYNC230
                     files[key] = (item["name"], stream, item.get("mime_type", "application/octet-stream"))
                     if album:
-                        entry = {"type": item["kind"], "media": f"attach://{key}",
-                                 "caption": item.get("caption", "")}
+                        entry: dict = {"type": item["kind"], "media": f"attach://{key}",
+                                       "caption": item.get("caption", "")}
+                        if bot_mode and entry["caption"]:
+                            entry["parse_mode"] = bot_mode
                         if item["kind"] == "document":
                             entry["disable_content_type_detection"] = True
                         media.append(entry)
@@ -107,6 +129,8 @@ class BotAdapter:
                     data["media"] = json.dumps(media)
                 else:
                     data["caption"] = items[0].get("caption", "")
+                    if bot_mode and data["caption"]:
+                        data["parse_mode"] = bot_mode
                     if items[0]["kind"] == "document":
                         data["disable_content_type_detection"] = "true"
                 response = await self.client.post(f"https://api.telegram.org/bot{token}/{method}",
@@ -147,9 +171,12 @@ class BotAdapter:
         except httpx.HTTPError:
             raise TelegramError("NETWORK_ERROR", "Telegram attachment download failed.") from None
 
-    async def edit(self, chat_id: str, message_id: str, text: str) -> Message:
-        raw = await self.call("editMessageText", {"chat_id": chat_id, "message_id": int(message_id),
-                                                "text": text, "link_preview_options": {"is_disabled": True}})
+    async def edit(self, chat_id: str, message_id: str, text: str, *, parse_mode: str = "plain") -> Message:
+        data: dict = {"chat_id": chat_id, "message_id": int(message_id),
+                      "text": text, "link_preview_options": {"is_disabled": True}}
+        if mode := self._bot_parse_mode(parse_mode):
+            data["parse_mode"] = mode
+        raw = await self.call("editMessageText", data)
         return self.normalize(raw, delivery="sent")
 
     async def delete(self, chat_id: str, message_id: str) -> dict:
@@ -177,7 +204,10 @@ class BotAdapter:
         await self.call("setMessageReaction", {"chat_id": chat_id, "message_id": int(message_id),
             "reaction": [{"type": "emoji", "emoji": emoji}] if emoji else [], "is_big": False})
 
-    async def forward(self, chat_id: str, source_chat_id: str, message_id: str, topic_id=None) -> Message:
+    async def forward(self, chat_id: str, source_chat_id: str, message_id: str, topic_id=None,
+                      *, schedule_date: int | None = None) -> Message:
+        if schedule_date is not None:
+            raise TelegramError("UNSUPPORTED_BY_MODE", "Scheduled messages require a personal TDLib profile.")
         data = {"chat_id": chat_id, "from_chat_id": source_chat_id, "message_id": int(message_id)}
         if topic_id:
             data["message_thread_id"] = int(topic_id)
@@ -195,6 +225,53 @@ class BotAdapter:
         if topic_id:
             data["message_thread_id"] = int(topic_id)
         return self.normalize(await self.call("sendPoll", data), delivery="sent")
+
+    async def send_typing(self, chat_id: str, duration_seconds: float = 3.0, topic_id: str | None = None) -> dict:
+        import asyncio
+        end = asyncio.get_running_loop().time() + duration_seconds
+        while True:
+            data: dict = {"chat_id": chat_id, "action": "typing"}
+            if topic_id:
+                data["message_thread_id"] = int(topic_id)
+            await self.call("sendChatAction", data)
+            remaining = end - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(4.0, remaining))
+            if end - asyncio.get_running_loop().time() <= 0.01:
+                break
+        return {"profile_id": self.profile.id, "mode": "bot", "chat_id": chat_id, "typed_seconds": duration_seconds}
+
+    async def send_sticker(self, chat_id: str, sticker_id: str, emoji: str = "", reply_to: str | None = None,
+                           topic_id: str | None = None, *, schedule_date: int | None = None) -> Message:
+        if schedule_date is not None:
+            raise TelegramError("UNSUPPORTED_BY_MODE", "Scheduled messages require a personal TDLib profile.")
+        data: dict = {"chat_id": chat_id, "sticker": sticker_id}
+        if emoji:
+            data["emoji"] = emoji
+        if reply_to:
+            data["reply_parameters"] = {"message_id": int(reply_to), "allow_sending_without_reply": False}
+        if topic_id:
+            data["message_thread_id"] = int(topic_id)
+        return self.normalize(await self.call("sendSticker", data), delivery="sent")
+
+    async def folders(self) -> list[dict]:
+        raise TelegramError("UNSUPPORTED_BY_MODE", "Bot API does not have chat folders.")
+
+    async def set_draft(self, chat_id: str, text: str | None, reply_to: str | None = None, topic_id: str | None = None) -> dict:
+        raise TelegramError("UNSUPPORTED_BY_MODE", "Bot API does not support cloud chat drafts.")
+
+    async def recent_stickers(self, limit: int = 50) -> list[dict]:
+        raise TelegramError("UNSUPPORTED_BY_MODE", "Bot API cannot list personal recent stickers.")
+
+    async def sticker_sets(self) -> list[dict]:
+        raise TelegramError("UNSUPPORTED_BY_MODE", "Bot API cannot list installed sticker sets.")
+
+    async def sticker_set(self, set_id: str) -> dict:
+        raise TelegramError("UNSUPPORTED_BY_MODE", "Bot API requires sticker set name lookup rather than personal set ID.")
+
+    async def vote_poll(self, chat_id: str, message_id: str, option_ids: list[int]) -> dict:
+        raise TelegramError("UNSUPPORTED_BY_MODE", "Bots cannot vote in polls.")
 
     async def close(self) -> None:
         await self.client.aclose()

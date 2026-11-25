@@ -25,6 +25,7 @@ class Message(Record):
     content_type: str = "text"
     reply_to_message_id: str | None = None
     outgoing: bool = False
+    sent_by_mcp: bool = False
     delivery: str = "received"
     permalink: str | None = None
     attachments: list[dict] = Field(default_factory=list)

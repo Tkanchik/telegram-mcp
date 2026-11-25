@@ -11,6 +11,7 @@ dependencies = ["mcp==2.3.0", "httpx>=0.28,<1", "anyio>=4.10,<5"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10", "pytest-asyncio>=1,<2", "ruff>=0.14,<1"]
+transcribe = ["faster-whisper>=1.0"]
 
 [project.scripts]
 telegram-mcp = "telegram_mcp.cli:main"

@@ -39,6 +39,26 @@
 - Verification in the project: 91 tests passed (68 existing + 23 new), Ruff clean, git diff --check clean. New installed CLI status returned authorized=true and all four chat scopes empty. Independent reviewer confirmed the final AnyIO correction. No Telegram MCP entry found in the user Codex config; registration was not changed. Baseline tests involving Python threads stalled in the restricted execution sandbox; the same original auth tests passed outside it. Full suite is run outside the sandbox with synthetic TDLib/Bot API responses.
 - Scope of this increment: downloads and status. Media sending/albums, Bot API download, reactions/topics, unread/permalinks, subscriptions/drafts and administrator scopes remain tracked follow-ups. No real messages sent and no real attachments downloaded.
 
+## Live test finding: voice-note reply gap, 2026-11-04
+
+- During a user-authorized Telegram conversation, `telegram_message_get` identified an incoming voice note and `telegram_attachment_download` downloaded its OGG file successfully. The MCP exposes the file but has no way to transcribe or summarize its speech, so a text-only caller cannot answer the voice note by content.
+- TDLib's `recognizeSpeech` may use Telegram server-side processing. Automatic approval review rejected that action because the user had authorized local transcription, not this additional processing. Do not invoke it implicitly or treat this rejection as permission for an indirect route.
+- The safe live workaround was to ask the sender for a short text reply. The temporary downloaded copy was deleted after the attempt.
+- Follow-up: design an explicit voice-note transcription capability with a local default, clear processing scope and retention, and tests for voice-note provenance, size limits, unsupported models and failure handling. Keep transcription separate from attachment download and never claim audio was understood when it was not.
+
+## Live conversation UX finding: read state, 2026-11-04
+
+- A test correspondent noticed that assistant-fetched messages remained unread in Telegram. This matches the current documented behavior (`README.md`: the server does not mark conversations read), but it makes a live back-and-forth look inconsistent to the correspondent.
+- Follow-up: consider an explicit, per-chat scoped mark-read operation or an opt-in read policy. Do not silently change read state during history/search calls; sending and reading are separate user-visible effects. Test authorization, repeated calls, newest-message races and failure reporting.
+- Conversation-quality finding: the caller used repeated acknowledgement/paraphrase plus a question on nearly every turn. The correspondent noticed the same sentence structure and recurring filler. This is agent response behavior, not a Telegram transport defect; apply the user-requested humanizer pass and vary or omit follow-up questions.
+
+## Applied live-conversation finding: explicit read mark, 2026-11-04
+
+- Added telegram_read_mark as an immutable preview executed via telegram_send_commit; exact message_id is retained, newer messages are never selected automatically. TDLib uses viewMessages(force_read=true), not openMessageContent.
+- Separate mark_read_chats plus read_chats are required at preview, commit and receipt retry. Defaults remain empty; bot mode explicitly unsupported. History/search never mark read implicitly. Reservations prevent repeated effects after uncertain outcomes.
+- Updated reply prompt to follow the user's recent writing style and avoid repetitive paraphrase-plus-question responses; the existing local humanizer rule was checked and applied.
+- Fresh project verification: 104 tests passed, Ruff and git diff --check clean. Independent review found no errors; receipt permission-revocation coverage was extended. No live read mark or configuration changes. Existing progress notes and untracked remote-gateway concept preserved.
+
 ## Local completion 0.2, 2026-11-10
 
 - User chose finishing the local MCP first; remote gateway excluded. Baseline 9287516, 104 tests. User's existing uncommitted notes, conversation guide, remote-gateway concept and private configuration backups preserved.

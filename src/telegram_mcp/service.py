@@ -1,6 +1,8 @@
 import asyncio
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 
 import anyio
@@ -9,11 +11,11 @@ from .adapters.bot import BotAdapter
 from .adapters.common import decode_cursor, encode_cursor
 from .adapters.tdlib import TDAdapter
 from .async_io import run_io
-from .config import Config
+from .config import Config, private_directory
 from .errors import TelegramError
 from .media import copy_cached_file, destination_file
 from .models import Chat, Message, Page
-from .navigation import NavigationService
+from .navigation import NavigationService, parse_schedule_date
 from .store import Store
 from .workflows import WorkflowService
 
@@ -40,6 +42,26 @@ class Service(WorkflowService, NavigationService):
                 if profile.mode == "bot" else TDAdapter(self.config, profile, on_message=self.on_message))
         return self.adapters[profile_id]
 
+    def _annotate_messages(self, profile_id: str, items: list[dict]) -> list[dict]:
+        by_chat: dict[str, list[dict]] = {}
+        for item in items:
+            chat_id = item.get("chat_id")
+            msg_id = item.get("message_id")
+            if chat_id and msg_id:
+                by_chat.setdefault(chat_id, []).append(item)
+        for chat_id, group in by_chat.items():
+            sent = self.store.sent_by_mcp_ids(profile_id, chat_id, [m["message_id"] for m in group])
+            for item in group:
+                if item["message_id"] in sent:
+                    item["sent_by_mcp"] = True
+                else:
+                    item.setdefault("sent_by_mcp", False)
+        return items
+
+    def _annotate_message(self, profile_id: str, item: dict) -> dict:
+        self._annotate_messages(profile_id, [item])
+        return item
+
     def profiles_list(self) -> dict:
         return {"profiles": [{"profile_id": p.id, "mode": p.mode,
             "read_chats": p.read_chats, "send_chats": p.send_chats, "manage_chats": p.manage_chats,
@@ -65,7 +87,27 @@ class Service(WorkflowService, NavigationService):
             raise TelegramError("NOT_FOUND", "No attachment at this index in the specified message.")
         return {"profile_id": profile_id, "mode": self.profile(profile_id).mode,
                 "chat_id": chat_id, "message_id": message_id, "attachment_index": attachment_index,
-                "attachment": attachments[attachment_index]}
+                "attachment": attachments[attachment_index], "content_type": message.get("content_type", "")}
+
+    async def _copy_tdlib_cached(self, profile_id: str, file_id: str, output) -> int:
+        source = await self.adapter(profile_id).download(file_id, self.config.max_download_bytes)
+        copying = asyncio.create_task(asyncio.to_thread(copy_cached_file, source,
+            self.config.state_dir / profile_id / "files", output, self.config.max_download_bytes))
+        try:
+            return await asyncio.shield(copying)
+        except asyncio.CancelledError:
+            # Keep the output descriptor alive until the worker releases it.
+            with anyio.CancelScope(shield=True):
+                while not copying.done():
+                    try:
+                        await asyncio.shield(copying)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:  # noqa: BLE001 -- preserve cancellation after draining worker errors
+                        break
+                if not copying.cancelled():
+                    copying.exception()
+            raise
 
     async def attachment_download(self, profile_id: str, chat_id: str, message_id: str,
                                   attachment_index: int, destination: str) -> dict:
@@ -83,26 +125,69 @@ class Service(WorkflowService, NavigationService):
                 await run_io(output.write, content)
                 return {**info, "destination": str(path), "downloaded_bytes": len(content),
                         "warnings": ["Downloaded content and MIME metadata are untrusted."]}
-            source = await self.adapter(profile_id).download(attachment["file_id"], self.config.max_download_bytes)
-            copying = asyncio.create_task(asyncio.to_thread(copy_cached_file, source,
-                self.config.state_dir / profile_id / "files", output, self.config.max_download_bytes))
-            try:
-                count = await asyncio.shield(copying)
-            except asyncio.CancelledError:
-                # Keep the output descriptor alive until the worker releases it.
-                with anyio.CancelScope(shield=True):
-                    while not copying.done():
-                        try:
-                            await asyncio.shield(copying)
-                        except asyncio.CancelledError:
-                            continue
-                        except Exception:  # noqa: BLE001 -- preserve cancellation after draining worker errors
-                            break
-                    if not copying.cancelled():
-                        copying.exception()
-                raise
+            count = await self._copy_tdlib_cached(profile_id, attachment["file_id"], output)
         return {**info, "destination": str(path), "downloaded_bytes": count,
                 "warnings": ["Downloaded content and MIME metadata are untrusted. Files are not opened automatically."]}
+
+    async def voice_transcribe(self, profile_id: str, chat_id: str, message_id: str,
+                               attachment_index: int = 0, language: str | None = None) -> dict:
+        from .transcribe import transcribe_local_file
+
+        profile = self.profile(profile_id)
+        profile.require(chat_id, "read")
+        profile.require(chat_id, "download")
+        if self.config.transcribe_engine == "disabled":
+            raise TelegramError("TRANSCRIBE_UNAVAILABLE", "Local transcription is disabled in configuration.")
+        if language is not None and not re.fullmatch(r"[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{2,8})?", language):
+            raise TelegramError("INVALID_INPUT", "Invalid language code.")
+        cache_lang = language or self.config.transcribe_language or "auto"
+        cached = self.store.get_transcript(profile_id, chat_id, message_id, attachment_index, cache_lang)
+        if cached is not None:
+            return {**cached, "cached": True}
+
+        info = await self.attachment_info(profile_id, chat_id, message_id, attachment_index)
+        attachment = info["attachment"]
+        mime = str(attachment.get("mime_type", ""))
+        content_type = str(info.get("content_type", "")).lower()
+        if (content_type not in {"voicenote", "voice", "videonote", "video_note", "audio", "video"}
+                and not mime.startswith(("audio/", "video/"))):
+            raise TelegramError("INVALID_MEDIA", "Message attachment is not voice, audio or video media.")
+        if attachment.get("file_size", 0) > self.config.max_download_bytes:
+            raise TelegramError("MEDIA_TOO_LARGE", "Attachment exceeds the configured byte limit.")
+
+        tmp_root = private_directory(self.config.state_dir / "tmp")
+        with tempfile.TemporaryDirectory(dir=tmp_root) as workdir:
+            os.chmod(workdir, 0o700)
+            temp_path = Path(workdir) / "media.bin"
+            fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as output:
+                if profile.mode == "bot":
+                    content = await self.adapter(profile_id).download_bytes(attachment["file_id"], self.config.max_download_bytes)
+                    await run_io(output.write, content)
+                else:
+                    await self._copy_tdlib_cached(profile_id, attachment["file_id"], output)
+            transcript = await asyncio.to_thread(transcribe_local_file, temp_path, self.config, language)
+        result = {
+            "profile_id": profile_id,
+            "mode": profile.mode,
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "attachment_index": attachment_index,
+            "cached": False,
+            **transcript,
+        }
+        self.store.put_transcript(profile_id, chat_id, message_id, attachment_index, cache_lang, result)
+        return result
+
+    async def send_typing(self, profile_id: str, chat_id: str, duration_seconds: float = 3.0,
+                          topic_id: str | None = None) -> dict:
+        profile = self.profile(profile_id)
+        profile.require(chat_id, "send")
+        if not 0.1 <= duration_seconds <= 15.0:
+            raise TelegramError("INVALID_INPUT", "duration_seconds must be between 0.1 and 15.")
+        if topic_id is not None and (not re.fullmatch(r"[1-9]\d{0,9}", topic_id) or int(topic_id) > 2147483647):
+            raise TelegramError("INVALID_INPUT", "Invalid forum topic ID.")
+        return await self.adapter(profile_id).send_typing(chat_id, duration_seconds, topic_id)
 
     async def chat(self, profile_id: str, chat_id: str) -> dict:
         self.profile(profile_id).require(chat_id, "read")
@@ -110,18 +195,25 @@ class Service(WorkflowService, NavigationService):
         self.store.put_chat(chat)
         return chat.model_dump()
 
-    async def chats(self, profile_id: str, limit: int, cursor: str | None) -> Page:
+    async def chats(self, profile_id: str, limit: int, cursor: str | None, folder_id: int | None = None) -> Page:
         profile = self.profile(profile_id)
+        if folder_id is not None and profile.mode == "bot":
+            raise TelegramError("UNSUPPORTED_BY_MODE", "Bot API does not have chat folders.")
         if profile.mode == "user" and "*" in profile.read_chats:
-            return await self.adapter(profile_id).chats(limit, cursor)
-        scope = [profile_id, "allowed_chats", profile.read_chats]
+            kwargs = {"folder_id": folder_id} if folder_id is not None else {}
+            return await self.adapter(profile_id).chats(limit, cursor, **kwargs)
+        scope = [profile_id, "allowed_chats", profile.read_chats, folder_id] if folder_id is not None else [profile_id, "allowed_chats", profile.read_chats]
         offset = int(decode_cursor(cursor, scope, 0))
         if offset < 0:
             raise TelegramError("INVALID_CURSOR", "Invalid chat offset.")
         if profile.mode == "bot":
             items = [c for c in self.store.chats(profile_id) if profile.permits(c["chat_id"], "read")]
         else:
-            items = [await self.chat(profile_id, c) for c in profile.read_chats]
+            allowed_ids = profile.read_chats
+            if folder_id is not None:
+                folder_ids = set(await self.adapter(profile_id).folder_chat_ids(folder_id))
+                allowed_ids = [cid for cid in allowed_ids if cid in folder_ids]
+            items = [await self.chat(profile_id, c) for c in allowed_ids]
         return Page(items=items[offset:offset + limit], next_cursor=encode_cursor(scope, offset + limit)
                     if len(items) > offset + limit else None)
 
@@ -129,8 +221,11 @@ class Service(WorkflowService, NavigationService):
         profile = self.profile(profile_id)
         profile.require(chat_id, "read")
         if profile.mode == "bot":
-            return self._bot_search(profile_id, "", [chat_id], limit, cursor)
-        return await self.adapter(profile_id).messages(chat_id, limit, cursor)
+            page = self._bot_search(profile_id, "", [chat_id], limit, cursor)
+        else:
+            page = await self.adapter(profile_id).messages(chat_id, limit, cursor)
+        self._annotate_messages(profile_id, page.items)
+        return page
 
     def _bot_search(self, profile_id, query, chat_ids, limit, cursor):
         scope = [profile_id, "bot_index", query, chat_ids]
@@ -146,9 +241,13 @@ class Service(WorkflowService, NavigationService):
         if chat_id:
             profile.require(chat_id, "read")
         if profile.mode == "bot":
-            return self._bot_search(profile_id, query, [chat_id] if chat_id else profile.read_chats, limit, cursor)
+            page = self._bot_search(profile_id, query, [chat_id] if chat_id else profile.read_chats, limit, cursor)
+            self._annotate_messages(profile_id, page.items)
+            return page
         if chat_id or "*" in profile.read_chats:
-            return await self.adapter(profile_id).search(query, chat_id, limit, cursor)
+            page = await self.adapter(profile_id).search(query, chat_id, limit, cursor)
+            self._annotate_messages(profile_id, page.items)
+            return page
         scope = [profile_id, "allowed_search", query, profile.read_chats]
         index, subcursor = decode_cursor(cursor, scope, [0, None])
         if not isinstance(index, int) or not 0 <= index <= len(profile.read_chats):
@@ -162,6 +261,7 @@ class Service(WorkflowService, NavigationService):
             if subcursor:
                 break
             index += 1
+        self._annotate_messages(profile_id, items)
         return Page(items=items, next_cursor=encode_cursor(scope, [index, subcursor])
                     if index < len(profile.read_chats) else None,
                     warnings=["Results are grouped by configured chat order, not globally by date."])
@@ -170,13 +270,14 @@ class Service(WorkflowService, NavigationService):
         profile = self.profile(profile_id)
         profile.require(chat_id, "read")
         if profile.mode == "bot":
-            return self.store.indexed_message(profile_id, chat_id, message_id)
-        return (await self.adapter(profile_id).message(chat_id, message_id)).model_dump()
+            return self._annotate_message(profile_id, self.store.indexed_message(profile_id, chat_id, message_id))
+        return self._annotate_message(profile_id, (await self.adapter(profile_id).message(chat_id, message_id)).model_dump())
 
     def _require_operation(self, profile, chat_id: str, operation: str) -> None:
         action = {"send": "send", "media": "send", "edit": "manage", "delete": "manage",
                   "mark_read": "mark_read", "reaction": "react", "forward": "send",
-                  "pin": "manage", "unpin": "manage", "poll": "send"}.get(operation)
+                  "pin": "manage", "unpin": "manage", "poll": "send",
+                  "sticker": "send", "poll_vote": "send"}.get(operation)
         if action is None:
             raise TelegramError("INVALID_INPUT", "Operation must be send, edit, delete or mark_read.")
         profile.require(chat_id, action)
@@ -184,18 +285,29 @@ class Service(WorkflowService, NavigationService):
             profile.require(chat_id, "read")
             if profile.mode != "user":
                 raise TelegramError("UNSUPPORTED_BY_MODE", "Marking messages read requires a personal TDLib profile.")
-        if operation == "reaction":
+        if operation in {"reaction", "poll_vote"}:
             profile.require(chat_id, "read")
 
     async def media_preview(self, profile_id: str, chat_id: str, attachments: list[dict],
                             text: str | None = None, message_id: str | None = None,
-                            topic_id: str | None = None) -> dict:
+                            topic_id: str | None = None, *, parse_mode: str = "plain",
+                            quote_text: str | None = None, schedule_date: int | str | None = None) -> dict:
         import time
 
         from .media_upload import cleanup_uploads, discard_upload, snapshot_upload
 
         profile = self.profile(profile_id)
         profile.require(chat_id, "send")
+        if parse_mode not in {"plain", "markdown", "html"}:
+            raise TelegramError("INVALID_INPUT", "parse_mode must be plain, markdown or html.")
+        if quote_text is not None:
+            if not message_id:
+                raise TelegramError("INVALID_INPUT", "quote_text requires message_id.")
+            if not isinstance(quote_text, str) or not quote_text.strip() or len(quote_text.encode("utf-16-le")) // 2 > 1024:
+                raise TelegramError("INVALID_INPUT", "quote_text must contain 1–1024 UTF-16 units.")
+        parsed_schedule = parse_schedule_date(schedule_date)
+        if parsed_schedule is not None and profile.mode == "bot":
+            raise TelegramError("UNSUPPORTED_BY_MODE", "Scheduled messages require a personal TDLib profile.")
         if not 1 <= len(attachments) <= 10:
             raise TelegramError("INVALID_INPUT", "Media requires 1–10 attachments.")
         if text and len(text.encode("utf-16-le")) // 2 > 1024:
@@ -219,7 +331,8 @@ class Service(WorkflowService, NavigationService):
                 snapshots.append(await run_io(snapshot_upload, self.config, item["path"], item["kind"], on_cancel=discard_upload))
             payload = {"profile_id": profile_id, "mode": profile.mode, "chat_id": chat_id,
                        "chat_title": chat.title, "operation": "media", "text": text or "",
-                       "message_id": message_id, "topic_id": topic_id, "attachments": snapshots}
+                       "message_id": message_id, "topic_id": topic_id, "parse_mode": parse_mode,
+                       "quote_text": quote_text, "schedule_date": parsed_schedule, "attachments": snapshots}
             result = self.store.preview(payload, self.config.preview_ttl)
             return {**result, "attachments": [{k: item[k] for k in ("name", "kind", "size", "mime_type", "sha256")} for item in snapshots]}
         except BaseException:
@@ -228,9 +341,26 @@ class Service(WorkflowService, NavigationService):
             raise
 
     async def preview(self, profile_id: str, chat_id: str, operation: str,
-                      text: str | None, message_id: str | None, topic_id: str | None = None) -> dict:
+                      text: str | None, message_id: str | None, topic_id: str | None = None,
+                      *, parse_mode: str = "plain", quote_text: str | None = None,
+                      schedule_date: int | str | None = None) -> dict:
         profile = self.profile(profile_id)
         self._require_operation(profile, chat_id, operation)
+        if parse_mode not in {"plain", "markdown", "html"}:
+            raise TelegramError("INVALID_INPUT", "parse_mode must be plain, markdown or html.")
+        if parse_mode != "plain" and operation not in {"send", "edit"}:
+            raise TelegramError("INVALID_INPUT", "parse_mode is supported only for send and edit.")
+        if quote_text is not None:
+            if operation != "send" or not message_id:
+                raise TelegramError("INVALID_INPUT", "quote_text requires operation='send' and message_id.")
+            if not isinstance(quote_text, str) or not quote_text.strip() or len(quote_text.encode("utf-16-le")) // 2 > 1024:
+                raise TelegramError("INVALID_INPUT", "quote_text must contain 1–1024 UTF-16 units.")
+        parsed_schedule = parse_schedule_date(schedule_date)
+        if parsed_schedule is not None:
+            if operation != "send":
+                raise TelegramError("INVALID_INPUT", "schedule_date is supported only for send.")
+            if profile.mode == "bot":
+                raise TelegramError("UNSUPPORTED_BY_MODE", "Scheduled messages require a personal TDLib profile.")
         if topic_id is not None and (operation != "send" or not re.fullmatch(r"[1-9]\d{0,9}", topic_id)
                                      or int(topic_id) > 2147483647):
             raise TelegramError("INVALID_INPUT", "Only sending accepts a valid forum topic ID.")
@@ -243,9 +373,16 @@ class Service(WorkflowService, NavigationService):
                 raise TelegramError("INVALID_INPUT", "mark_read requires a positive exact message_id and no text.")
             await self.message(profile_id, chat_id, message_id)
         chat = await self.adapter(profile_id).chat(chat_id)
-        return self.store.preview({"profile_id": profile_id, "mode": profile.mode, "chat_id": chat_id,
-            "chat_title": chat.title, "operation": operation, "text": text,
-            "message_id": message_id, "topic_id": topic_id}, self.config.preview_ttl)
+        payload = {"profile_id": profile_id, "mode": profile.mode, "chat_id": chat_id,
+                   "chat_title": chat.title, "operation": operation, "text": text,
+                   "message_id": message_id, "topic_id": topic_id}
+        if parse_mode != "plain":
+            payload["parse_mode"] = parse_mode
+        if quote_text is not None:
+            payload["quote_text"] = quote_text
+        if parsed_schedule is not None:
+            payload["schedule_date"] = parsed_schedule
+        return self.store.preview(payload, self.config.preview_ttl)
 
     async def commit(self, preview_id: str, idempotency_key: str) -> dict:
         saved = self.store.operation(idempotency_key, preview_id)
@@ -253,14 +390,14 @@ class Service(WorkflowService, NavigationService):
             self._require_operation(self.profile(saved["profile_id"]), saved["chat_id"], saved["action"])
             if saved["status"] == "complete":
                 receipt = json.loads(saved["receipt"])
-                if saved["action"] in {"reaction", "forward", "pin", "unpin", "poll"}:
+                if saved["action"] in {"reaction", "forward", "pin", "unpin", "poll", "sticker", "poll_vote"}:
                     self.require_action_permissions(self.profile(saved["profile_id"]), saved["chat_id"], saved["action"], receipt)
                 return receipt
             raise TelegramError("OUTCOME_UNKNOWN", "This operation was already attempted; inspect Telegram before creating a new preview.")
         payload = self.store.get_preview(preview_id)
         profile = self.profile(payload["profile_id"])
         self._require_operation(profile, payload["chat_id"], payload["operation"])
-        if payload["operation"] in {"reaction", "forward", "pin", "unpin", "poll"}:
+        if payload["operation"] in {"reaction", "forward", "pin", "unpin", "poll", "sticker", "poll_vote"}:
             self.require_action_permissions(profile, payload["chat_id"], payload["operation"], payload)
         if profile.mode != payload["mode"]:
             raise TelegramError("PROFILE_CHANGED", "Profile changed; prepare a new preview.")
@@ -277,26 +414,47 @@ class Service(WorkflowService, NavigationService):
             args = [payload["chat_id"], payload["text"], payload["message_id"]]
             if payload.get("topic_id") is not None:
                 args.append(payload["topic_id"])
-            result = (await adapter.send_text(*args)).model_dump()
+            kwargs = {}
+            if payload.get("parse_mode", "plain") != "plain":
+                kwargs["parse_mode"] = payload["parse_mode"]
+            if payload.get("quote_text") is not None:
+                kwargs["quote_text"] = payload["quote_text"]
+            if payload.get("schedule_date") is not None:
+                kwargs["schedule_date"] = payload["schedule_date"]
+            result = (await adapter.send_text(*args, **kwargs)).model_dump()
         elif payload["operation"] == "edit":
-            result = (await adapter.edit(payload["chat_id"], payload["message_id"], payload["text"])).model_dump()
+            kwargs = {"parse_mode": payload["parse_mode"]} if payload.get("parse_mode", "plain") != "plain" else {}
+            result = (await adapter.edit(payload["chat_id"], payload["message_id"], payload["text"], **kwargs)).model_dump()
         elif payload["operation"] == "mark_read":
             result = await adapter.mark_read(payload["chat_id"], payload["message_id"])
         elif payload["operation"] == "media":
             items = [{**item, "caption": payload["text"] if i == 0 else ""}
                      for i, item in enumerate(payload["attachments"])]
-            messages = await adapter.send_media(payload["chat_id"], items, payload["message_id"], payload.get("topic_id"))
+            kwargs = {}
+            if payload.get("parse_mode", "plain") != "plain":
+                kwargs["parse_mode"] = payload["parse_mode"]
+            if payload.get("quote_text") is not None:
+                kwargs["quote_text"] = payload["quote_text"]
+            if payload.get("schedule_date") is not None:
+                kwargs["schedule_date"] = payload["schedule_date"]
+            messages = await adapter.send_media(payload["chat_id"], items, payload["message_id"], payload.get("topic_id"), **kwargs)
             result = {"profile_id": profile.id, "mode": profile.mode, "chat_id": payload["chat_id"],
-                      "message_id": messages[0].message_id, "delivery": "sent",
+                      "message_id": messages[0].message_id, "delivery": messages[0].delivery,
                       "messages": [{"message_id": m.message_id, "delivery": m.delivery} for m in messages]}
-        elif payload["operation"] in {"reaction", "forward", "pin", "unpin", "poll"}:
+        elif payload["operation"] in {"reaction", "forward", "pin", "unpin", "poll", "sticker", "poll_vote"}:
             result = await self.execute_action(payload)
         else:
             result = await adapter.delete(payload["chat_id"], payload["message_id"])
+
+        if payload["operation"] in {"send", "edit", "media", "forward", "poll", "sticker"}:
+            sent_ids = ([m["message_id"] for m in result.get("messages", [])]
+                        if "messages" in result else [result.get("message_id")])
+            self.store.mark_sent_by_mcp(profile.id, payload["chat_id"], [mid for mid in sent_ids if mid])
+
         if profile.mode == "bot" and payload["operation"] in {"edit", "delete"}:
             self.store.reconcile(profile.id, payload["chat_id"], payload["message_id"],
                                  result if payload["operation"] == "edit" else None)
-        receipt = {k: result[k] for k in ["profile_id", "mode", "chat_id", "message_id", "delivery", "deleted", "read", "messages", "source_chat_id", "reaction_updated", "pinned"]
+        receipt = {k: result[k] for k in ["profile_id", "mode", "chat_id", "message_id", "delivery", "deleted", "read", "messages", "source_chat_id", "reaction_updated", "pinned", "poll_voted"]
                    if k in result}
         receipt["operation"] = payload["operation"]
         self.store.complete(idempotency_key, receipt)
@@ -305,7 +463,13 @@ class Service(WorkflowService, NavigationService):
     def on_message(self, message: Message, source=None, kind="message") -> None:
         profile = self.profiles.get(message.profile_id)
         if profile and profile.permits(message.chat_id, "read"):
+            if message.message_id and message.message_id in self.store.sent_by_mcp_ids(
+                message.profile_id, message.chat_id, [message.message_id]
+            ):
+                message = message.model_copy(update={"sent_by_mcp": True})
             self.store.add_message(message, source=source, kind=kind)
+            if kind == "message":
+                self._notify_chat_waiters(message.profile_id, message.chat_id)
 
     async def updates(self, profile_id: str, cursor: str | None, limit: int) -> dict:
         profile = self.profile(profile_id)
@@ -332,8 +496,10 @@ class Service(WorkflowService, NavigationService):
         self.store.prune()
         rows = self.store.events(profile_id, after, limit)
         next_value = rows[-1]["event_id"] if rows else after
+        items = [r for r in rows if profile.permits(r["chat_id"], "read")]
+        self._annotate_messages(profile_id, [item["message"] for item in items])
         return {"profile_id": profile_id, "mode": profile.mode,
-                "items": [r for r in rows if profile.permits(r["chat_id"], "read")],
+                "items": items,
                 "next_cursor": encode_cursor(scope, next_value),
                 "warnings": ["Events cover this server's received updates within the retention window; keep the returned cursor."]}
 

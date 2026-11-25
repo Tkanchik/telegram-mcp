@@ -6,6 +6,10 @@ download_roots = [] # Existing allowed directories, absolute or relative to this
 max_download_bytes = 20971520 # 20 MiB per attachment; TDLib also enforces a bounded transfer.
 upload_roots = [] # Existing source directories allowed for media previews.
 max_upload_bytes = 20971520 # Per attachment, at most 50 MiB.
+# transcribe_engine = "auto" # auto, faster_whisper, whisper_cli, or disabled
+# transcribe_model = "base" # Whisper model name or local GGML model path for whisper-cli
+# transcribe_device = "auto" # auto, cpu, or cuda
+# daemon_socket = ".state/daemon.sock" # Shared Unix socket for `serve --daemon`
 
 [[profiles]]
 id = "personal"

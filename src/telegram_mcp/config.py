@@ -60,6 +60,12 @@ class Config(BaseModel):
     max_download_bytes: int = Field(default=20 * 1024 * 1024, ge=1, le=2 * 1024 * 1024 * 1024)
     upload_roots: list[Path] = Field(default_factory=list)
     max_upload_bytes: int = Field(default=20 * 1024 * 1024, ge=1, le=50 * 1024 * 1024)
+    transcribe_engine: Literal["auto", "faster_whisper", "whisper_cli", "disabled"] = "auto"
+    transcribe_model: str = "base"
+    transcribe_command: str | None = None
+    transcribe_device: Literal["auto", "cpu", "cuda"] = "auto"
+    transcribe_language: str | None = None
+    daemon_socket: Path | None = None
     profiles: list[Profile] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -67,6 +73,9 @@ class Config(BaseModel):
         if len({p.id for p in self.profiles}) != len(self.profiles):
             raise ValueError("Profile IDs must be unique.")
         return self
+
+    def effective_daemon_socket(self) -> Path:
+        return self.daemon_socket or (self.state_dir / "daemon.sock")
 
 
 def private_directory(path: Path) -> Path:
@@ -84,6 +93,9 @@ def load_config(path: Path) -> Config:
         data = tomllib.load(stream)
     state = Path(data.get("state_dir", ".state")).expanduser()
     data["state_dir"] = state if state.is_absolute() else path.absolute().parent / state
+    if data.get("daemon_socket"):
+        sock = Path(data["daemon_socket"]).expanduser()
+        data["daemon_socket"] = sock if sock.is_absolute() else path.absolute().parent / sock
     if data.get("tdlib_path"):
         library = Path(data["tdlib_path"]).expanduser()
         data["tdlib_path"] = str(library if library.is_absolute() else path.absolute().parent / library)

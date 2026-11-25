@@ -1,4 +1,6 @@
 import asyncio
+import re
+import time
 from pathlib import Path
 
 import anyio
@@ -22,6 +24,7 @@ class TDAdapter:
         self._download_lock = asyncio.Lock()
         self._sends: dict[tuple, asyncio.Future] = {}
         self._outcomes: dict[tuple, dict] = {}
+        self._folders: list[dict] = []
         if client is not None:
             client.on_update = self.handle_update
 
@@ -118,6 +121,8 @@ class TDAdapter:
 
     def handle_update(self, event: dict) -> None:
         kind = event.get("@type")
+        if kind == "updateChatFolders":
+            self._folders = list(event.get("chat_folders", []))
         if kind in {"updateMessageSendSucceeded", "updateMessageSendFailed"}:
             raw = event["message"]
             key = (raw["chat_id"], event["old_message_id"])
@@ -136,23 +141,49 @@ class TDAdapter:
         return Chat(profile_id=self.profile.id, mode="user", chat_id=str(raw["id"]),
                     title=raw["title"], type=kind, unread_count=raw.get("unread_count", 0))
 
-    async def chats(self, limit: int, cursor: str | None) -> Page:
-        scope = [self.profile.id, "chats"]
+    async def folders(self) -> list[dict]:
+        await self.ensure_ready()
+        items = []
+        for folder in self._folders:
+            name = (folder.get("name") or {}).get("text", {})
+            title = name.get("text", "") if isinstance(name, dict) else str(name)
+            items.append({
+                "folder_id": folder["id"],
+                "title": title,
+                "color_id": folder.get("color_id"),
+                "is_shareable": folder.get("is_shareable", False),
+            })
+        return items
+
+    async def folder_chat_ids(self, folder_id: int, limit: int = 1000) -> list[str]:
+        chat_list = {"@type": "chatListFolder", "chat_folder_id": folder_id}
+        try:
+            await self.request({"@type": "loadChats", "chat_list": chat_list, "limit": limit})
+        except TelegramError as error:
+            if error.code != "NOT_FOUND":
+                raise
+        raw = await self.request({"@type": "getChats", "chat_list": chat_list, "limit": limit})
+        return [str(c) for c in raw.get("chat_ids", [])]
+
+    async def chats(self, limit: int, cursor: str | None, folder_id: int | None = None) -> Page:
+        scope = [self.profile.id, "chats"] if folder_id is None else [self.profile.id, "chats", folder_id]
         offset = int(decode_cursor(cursor, scope, 0))
         if not 0 <= offset < 1000:
             raise TelegramError("INVALID_CURSOR", "Chat scan is limited to 1000 loaded chats.")
         count = min(offset + limit + 1, 1000)
+        chat_list = {"@type": "chatListMain"} if folder_id is None else {"@type": "chatListFolder", "chat_folder_id": folder_id}
         try:
-            await self.request({"@type": "loadChats", "chat_list": {"@type": "chatListMain"}, "limit": count})
+            await self.request({"@type": "loadChats", "chat_list": chat_list, "limit": count})
         except TelegramError as error:
             if error.code != "NOT_FOUND":
                 raise
-        raw = await self.request({"@type": "getChats", "chat_list": {"@type": "chatListMain"}, "limit": count})
+        raw = await self.request({"@type": "getChats", "chat_list": chat_list, "limit": count})
         ids = raw.get("chat_ids", [])
         items = [(await self.chat(str(c))).model_dump() for c in ids[offset:offset + limit]]
         next_cursor = encode_cursor(scope, offset + limit) if len(ids) > offset + limit else None
         return Page(items=items, next_cursor=next_cursor,
-                    warnings=["Live main-chat order may change between pages; archive is excluded."])
+                    warnings=["Live chat order may change between pages; archive is excluded." if folder_id is not None
+                              else "Live main-chat order may change between pages; archive is excluded."])
 
     async def messages(self, chat_id: str, limit: int, cursor: str | None) -> Page:
         scope = [self.profile.id, "history", chat_id]
@@ -193,17 +224,47 @@ class TDAdapter:
         raw = await self.request({"@type": "getMessage", "chat_id": int(chat_id), "message_id": int(message_id)})
         return self.normalize(raw)
 
+    async def formatted_text(self, text: str, parse_mode: str = "plain") -> dict:
+        if parse_mode == "plain" or not text:
+            return {"@type": "formattedText", "text": text, "entities": []}
+        mode = ({"@type": "textParseModeMarkdown", "version": 2} if parse_mode == "markdown"
+                else {"@type": "textParseModeHTML"})
+        return await self.request({"@type": "parseTextEntities", "text": text, "parse_mode": mode})
+
     @staticmethod
-    def text_content(text: str) -> dict:
-        return {"@type": "inputMessageText", "text": {"@type": "formattedText", "text": text, "entities": []},
+    def text_content(text: str, formatted: dict | None = None) -> dict:
+        return {"@type": "inputMessageText",
+                "text": formatted or {"@type": "formattedText", "text": text, "entities": []},
                 "link_preview_options": {"@type": "linkPreviewOptions", "is_disabled": True}, "clear_draft": False}
 
-    async def send_text(self, chat_id: str, text: str, reply_to: str | None, topic_id: str | None = None) -> Message:
+    @staticmethod
+    def _reply_to(reply_to: str | None, quote_text: str | None = None) -> dict | None:
+        if not reply_to:
+            return None
+        payload: dict = {"@type": "inputMessageReplyToMessage", "message_id": int(reply_to)}
+        if quote_text:
+            payload["quote"] = {"@type": "inputTextQuote",
+                                "text": {"@type": "formattedText", "text": quote_text, "entities": []},
+                                "position": 0}
+        return payload
+
+    @staticmethod
+    def _send_options(schedule_date: int | None = None) -> dict:
+        options: dict = {"@type": "messageSendOptions", "paid_message_star_count": 0, "allow_paid_broadcast": False}
+        if schedule_date is not None:
+            options["scheduling_state"] = {"@type": "messageSchedulingStateSendAtDate",
+                                           "send_date": schedule_date, "repeat_period": 0}
+        return options
+
+    async def send_text(self, chat_id: str, text: str, reply_to: str | None, topic_id: str | None = None,
+                        *, parse_mode: str = "plain", quote_text: str | None = None,
+                        schedule_date: int | None = None) -> Message:
+        formatted = await self.formatted_text(text, parse_mode)
         raw = await self.request({"@type": "sendMessage", "chat_id": int(chat_id),
             "topic_id": {"@type": "messageTopicForum", "forum_topic_id": int(topic_id)} if topic_id else None,
-            "reply_to": {"@type": "inputMessageReplyToMessage", "message_id": int(reply_to)} if reply_to else None,
-            "options": {"@type": "messageSendOptions", "paid_message_star_count": 0, "allow_paid_broadcast": False},
-            "reply_markup": None, "input_message_content": self.text_content(text)})
+            "reply_to": self._reply_to(reply_to, quote_text),
+            "options": self._send_options(schedule_date),
+            "reply_markup": None, "input_message_content": self.text_content(text, formatted)})
         return await self._finalize_send(raw)
 
     async def _finalize_send(self, raw: dict) -> Message:
@@ -225,10 +286,11 @@ class TDAdapter:
                 raise TelegramError("OUTCOME_UNKNOWN", "Message delivery is unconfirmed; inspect history before retrying.") from None
             finally:
                 self._sends.pop(key, None)
-        return self.normalize(raw, delivery="sent")
+        delivery = "scheduled" if raw.get("scheduling_state") else "sent"
+        return self.normalize(raw, delivery=delivery)
 
     @staticmethod
-    def media_content(item: dict) -> dict:
+    def media_content(item: dict, formatted_caption: dict | None = None) -> dict:
         kind = item["kind"]
         nested = {"@type": "inputFileLocal", "path": item["path"]}
         fields = {
@@ -245,21 +307,27 @@ class TDAdapter:
         }
         name, field, values = fields[kind]
         content = {"@type": f"inputMessage{name}", field: {"@type": f"input{name}", **values},
-                   "caption": {"@type": "formattedText", "text": item.get("caption", ""), "entities": []}}
+                   "caption": formatted_caption or {"@type": "formattedText", "text": item.get("caption", ""), "entities": []}}
         if kind in {"photo", "video", "voice"}:
             content["self_destruct_type"] = None
         if kind in {"photo", "video"}:
             content.update(show_caption_above_media=False, has_spoiler=False)
         return content
 
-    async def send_media(self, chat_id: str, items: list[dict], reply_to=None, topic_id=None) -> list[Message]:
+    async def send_media(self, chat_id: str, items: list[dict], reply_to=None, topic_id=None,
+                         *, parse_mode: str = "plain", quote_text: str | None = None,
+                         schedule_date: int | None = None) -> list[Message]:
         validate_items(items)
         album = len(items) > 1
         query = {"@type": "sendMessageAlbum" if album else "sendMessage", "chat_id": int(chat_id),
                  "topic_id": {"@type": "messageTopicForum", "forum_topic_id": int(topic_id)} if topic_id else None,
-                 "reply_to": {"@type": "inputMessageReplyToMessage", "message_id": int(reply_to)} if reply_to else None,
-                 "options": {"@type": "messageSendOptions", "paid_message_star_count": 0, "allow_paid_broadcast": False}}
-        contents = [self.media_content(item) for item in items]
+                 "reply_to": self._reply_to(reply_to, quote_text),
+                 "options": self._send_options(schedule_date)}
+        contents = []
+        for item in items:
+            caption = item.get("caption", "")
+            formatted = await self.formatted_text(caption, parse_mode) if caption and parse_mode != "plain" else None
+            contents.append(self.media_content(item, formatted))
         if album:
             query["input_message_contents"] = contents
         else:
@@ -276,9 +344,11 @@ class TDAdapter:
             raise TelegramError("OUTCOME_UNKNOWN", "Attachment delivery is partly unconfirmed; inspect history before retrying.")
         return outcomes
 
-    async def edit(self, chat_id: str, message_id: str, text: str) -> Message:
+    async def edit(self, chat_id: str, message_id: str, text: str, *, parse_mode: str = "plain") -> Message:
+        formatted = await self.formatted_text(text, parse_mode)
         raw = await self.request({"@type": "editMessageText", "chat_id": int(chat_id),
-            "message_id": int(message_id), "reply_markup": None, "input_message_content": self.text_content(text)})
+            "message_id": int(message_id), "reply_markup": None,
+            "input_message_content": self.text_content(text, formatted)})
         return self.normalize(raw, delivery="sent")
 
     async def delete(self, chat_id: str, message_id: str) -> dict:
@@ -364,11 +434,12 @@ class TDAdapter:
                 await self.request({"@type": "removeMessageReaction", "chat_id": int(chat_id),
                                     "message_id": int(message_id), "reaction_type": kind})
 
-    async def forward(self, chat_id: str, source_chat_id: str, message_id: str, topic_id=None) -> Message:
+    async def forward(self, chat_id: str, source_chat_id: str, message_id: str, topic_id=None,
+                      *, schedule_date: int | None = None) -> Message:
         raw = await self.request({"@type": "forwardMessages", "chat_id": int(chat_id),
             "topic_id": {"@type": "messageTopicForum", "forum_topic_id": int(topic_id)} if topic_id else None,
             "from_chat_id": int(source_chat_id), "message_ids": [int(message_id)],
-            "options": {"@type": "messageSendOptions", "paid_message_star_count": 0, "allow_paid_broadcast": False},
+            "options": self._send_options(schedule_date),
             "send_copy": False, "remove_caption": False})
         messages = raw.get("messages", [])
         if len(messages) != 1 or not messages[0]:
@@ -396,6 +467,127 @@ class TDAdapter:
             "topic_id": {"@type": "messageTopicForum", "forum_topic_id": int(topic_id)} if topic_id else None,
             "reply_to": None, "reply_markup": None, "input_message_content": content,
             "options": {"@type": "messageSendOptions", "paid_message_star_count": 0, "allow_paid_broadcast": False}})
+        return await self._finalize_send(raw)
+
+    async def vote_poll(self, chat_id: str, message_id: str, option_ids: list[int]) -> dict:
+        await self.request({"@type": "setPollAnswer", "chat_id": int(chat_id),
+                            "message_id": int(message_id), "option_ids": option_ids})
+        return {"profile_id": self.profile.id, "mode": "user", "chat_id": chat_id,
+                "message_id": message_id, "poll_voted": True, "option_ids": option_ids}
+
+    async def send_typing(self, chat_id: str, duration_seconds: float = 3.0, topic_id: str | None = None) -> dict:
+        topic = {"@type": "messageTopicForum", "forum_topic_id": int(topic_id)} if topic_id else None
+        end = asyncio.get_running_loop().time() + duration_seconds
+        try:
+            while True:
+                await self.request({"@type": "sendChatAction", "chat_id": int(chat_id),
+                                    "topic_id": topic, "business_connection_id": "",
+                                    "action": {"@type": "chatActionTyping"}})
+                remaining = end - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(4.0, remaining))
+                if end - asyncio.get_running_loop().time() <= 0.01:
+                    break
+        finally:
+            if self.client is not None:
+                with anyio.CancelScope(shield=True):
+                    try:
+                        await asyncio.wait_for(
+                            self.client.request({"@type": "sendChatAction", "chat_id": int(chat_id),
+                                                 "topic_id": topic, "business_connection_id": "",
+                                                 "action": {"@type": "chatActionCancel"}}),
+                            timeout=2.0,
+                        )
+                    except (TimeoutError, TelegramError):
+                        pass
+        return {"profile_id": self.profile.id, "mode": "user", "chat_id": chat_id,
+                "typed_seconds": duration_seconds}
+
+    async def set_draft(self, chat_id: str, text: str | None, reply_to: str | None = None,
+                        topic_id: str | None = None, *, parse_mode: str = "plain") -> dict:
+        topic = {"@type": "messageTopicForum", "forum_topic_id": int(topic_id)} if topic_id else None
+        if text is None:
+            draft = None
+        else:
+            formatted = await self.formatted_text(text, parse_mode)
+            draft = {
+                "@type": "draftMessage",
+                "reply_to": self._reply_to(reply_to),
+                "date": int(time.time()),
+                "content": {
+                    "@type": "draftMessageContentText",
+                    "text": formatted,
+                    "link_preview_options": {"@type": "linkPreviewOptions", "is_disabled": True},
+                },
+                "effect_id": 0,
+                "suggested_post_info": None,
+            }
+        await self.request({"@type": "setChatDraftMessage", "chat_id": int(chat_id),
+                            "topic_id": topic, "draft_message": draft})
+        return {"profile_id": self.profile.id, "mode": "user", "chat_id": chat_id,
+                "cloud_draft": text is not None}
+
+    @staticmethod
+    def _normalize_sticker(raw: dict) -> dict:
+        file_obj = raw.get("sticker") or {}
+        remote_obj = file_obj.get("remote") or {}
+        fmt = (raw.get("format") or {}).get("@type", "").removeprefix("stickerFormat").lower()
+        return {
+            "file_id": str(file_obj["id"]) if "id" in file_obj else "",
+            "remote_id": remote_obj.get("id"),
+            "set_id": str(raw["set_id"]) if "set_id" in raw else None,
+            "emoji": raw.get("emoji", ""),
+            "width": raw.get("width", 0),
+            "height": raw.get("height", 0),
+            "format": fmt or None,
+        }
+
+    async def recent_stickers(self, limit: int = 50) -> list[dict]:
+        raw = await self.request({"@type": "getRecentStickers", "is_attached": False})
+        return [self._normalize_sticker(s) for s in raw.get("stickers", [])[:limit]]
+
+    async def sticker_sets(self) -> list[dict]:
+        raw = await self.request({"@type": "getInstalledStickerSets",
+                                  "sticker_type": {"@type": "stickerTypeRegular"}})
+        return [{
+            "set_id": str(s["id"]),
+            "title": s.get("title", ""),
+            "name": s.get("name", ""),
+            "size": s.get("size", 0),
+            "is_official": s.get("is_official", False),
+        } for s in raw.get("sets", [])]
+
+    async def sticker_set(self, set_id: str) -> dict:
+        raw = await self.request({"@type": "getStickerSet", "set_id": int(set_id)})
+        return {
+            "set_id": str(raw["id"]),
+            "title": raw.get("title", ""),
+            "name": raw.get("name", ""),
+            "stickers": [self._normalize_sticker(s) for s in raw.get("stickers", [])],
+        }
+
+    async def send_sticker(self, chat_id: str, sticker_id: str, emoji: str = "",
+                           reply_to: str | None = None, topic_id: str | None = None,
+                           *, schedule_date: int | None = None) -> Message:
+        input_file = ({"@type": "inputFileId", "id": int(sticker_id)}
+                      if re.fullmatch(r"\d+", sticker_id)
+                      else {"@type": "inputFileRemote", "id": sticker_id})
+        content = {
+            "@type": "inputMessageSticker",
+            "sticker": {"@type": "inputSticker", "sticker": input_file, "thumbnail": None,
+                        "width": 0, "height": 0},
+            "emoji": emoji,
+        }
+        raw = await self.request({
+            "@type": "sendMessage",
+            "chat_id": int(chat_id),
+            "topic_id": {"@type": "messageTopicForum", "forum_topic_id": int(topic_id)} if topic_id else None,
+            "reply_to": self._reply_to(reply_to),
+            "options": self._send_options(schedule_date),
+            "reply_markup": None,
+            "input_message_content": content,
+        })
         return await self._finalize_send(raw)
 
     async def close(self) -> None:

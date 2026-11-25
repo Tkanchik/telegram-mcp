@@ -1,5 +1,7 @@
 """Scoped navigation and immutable action preparation."""
 import re
+import time
+from datetime import UTC, datetime
 
 from .adapters.common import decode_cursor, encode_cursor
 from .errors import TelegramError
@@ -17,6 +19,34 @@ def bounded_text(value, maximum):
         raise TelegramError('INVALID_INPUT', f'Text must contain 1–{maximum} UTF-16 units.')
 
 
+def parse_schedule_date(value) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TelegramError('INVALID_INPUT', 'schedule_date must be a Unix timestamp or ISO-8601 UTC string.')
+    if isinstance(value, int):
+        ts = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if re.fullmatch(r'\d{1,12}', text):
+            ts = int(text)
+        else:
+            normalized = text[:-1] + '+00:00' if text.endswith('Z') else text
+            try:
+                dt = datetime.fromisoformat(normalized)
+            except ValueError:
+                raise TelegramError('INVALID_INPUT', 'Invalid ISO-8601 schedule_date.') from None
+            if dt.tzinfo is None:
+                raise TelegramError('INVALID_INPUT', 'ISO-8601 schedule_date must include a timezone or Z.')
+            ts = int(dt.astimezone(UTC).timestamp())
+    else:
+        raise TelegramError('INVALID_INPUT', 'schedule_date must be a Unix timestamp or ISO-8601 UTC string.')
+    now = int(time.time())
+    if ts <= now + 10 or ts > now + 365 * 86400:
+        raise TelegramError('INVALID_INPUT', 'schedule_date must be between 10 seconds and 365 days in the future.')
+    return ts
+
+
 class NavigationService:
     def _navigation_profile(self, profile_id, chat_id=None, limit=100):
         if type(limit) is not int or not 1 <= limit <= 100:
@@ -26,6 +56,35 @@ class NavigationService:
             exact_id(chat_id, chat=True)
             profile.require(chat_id, 'read')
         return profile
+
+    async def folders(self, profile_id):
+        profile = self.profile(profile_id)
+        if profile.mode == 'bot':
+            raise TelegramError('UNSUPPORTED_BY_MODE', 'Bot API does not have chat folders.')
+        return {'profile_id': profile_id, 'mode': profile.mode, 'items': await self.adapter(profile_id).folders()}
+
+    async def recent_stickers(self, profile_id, limit=50):
+        profile = self._navigation_profile(profile_id, limit=limit)
+        if profile.mode == 'bot':
+            raise TelegramError('UNSUPPORTED_BY_MODE', 'Bot API cannot list personal recent stickers.')
+        return {'profile_id': profile_id, 'mode': profile.mode,
+                'items': await self.adapter(profile_id).recent_stickers(limit)}
+
+    async def sticker_sets(self, profile_id):
+        profile = self.profile(profile_id)
+        if profile.mode == 'bot':
+            raise TelegramError('UNSUPPORTED_BY_MODE', 'Bot API cannot list installed sticker sets.')
+        return {'profile_id': profile_id, 'mode': profile.mode,
+                'items': await self.adapter(profile_id).sticker_sets()}
+
+    async def sticker_set(self, profile_id, set_id):
+        profile = self.profile(profile_id)
+        if not isinstance(set_id, str) or not re.fullmatch(r'[1-9]\d{0,19}', set_id):
+            raise TelegramError('INVALID_INPUT', 'Use an exact positive sticker set ID.')
+        if profile.mode == 'bot':
+            raise TelegramError('UNSUPPORTED_BY_MODE', 'Bot API cannot read personal sticker set IDs.')
+        return {'profile_id': profile_id, 'mode': profile.mode,
+                **await self.adapter(profile_id).sticker_set(set_id)}
 
     async def topics(self, profile_id, chat_id, limit=50, cursor=None):
         profile = self._navigation_profile(profile_id, chat_id, limit)
@@ -49,6 +108,8 @@ class NavigationService:
             if (item.get('profile_id') != profile_id or item.get('mode') != current.mode
                     or not current.permits(item.get('chat_id', ''), 'read')):
                 raise TelegramError('PERMISSION_DENIED', 'Thread contains messages outside the readable scope.')
+        if hasattr(self, '_annotate_messages'):
+            self._annotate_messages(profile_id, page.items)
         return page
 
     async def message_link(self, profile_id, chat_id, message_id):
@@ -96,27 +157,38 @@ class NavigationService:
 
     def require_action_permissions(self, profile, chat_id, operation, details):
         profile.require(chat_id, {'reaction': 'react', 'forward': 'send', 'poll': 'send',
-                                  'pin': 'manage', 'unpin': 'manage'}[operation])
-        if operation == 'reaction':
+                                  'pin': 'manage', 'unpin': 'manage', 'sticker': 'send',
+                                  'poll_vote': 'send'}[operation])
+        if operation in {'reaction', 'poll_vote'}:
             profile.require(chat_id, 'read')
         if operation == 'forward':
             profile.require(details['source_chat_id'], 'read')
 
     async def action_preview(self, profile_id, chat_id, operation, details):
-        allowed = {'reaction': {'message_id', 'emoji'}, 'forward': {'source_chat_id', 'message_id', 'topic_id'},
-                   'pin': {'message_id'}, 'unpin': {'message_id'},
-                   'poll': {'question', 'options', 'is_anonymous', 'topic_id'}}
+        allowed = {
+            'reaction': {'message_id', 'emoji'},
+            'forward': {'source_chat_id', 'message_id', 'topic_id', 'schedule_date'},
+            'pin': {'message_id'},
+            'unpin': {'message_id'},
+            'poll': {'question', 'options', 'is_anonymous', 'topic_id'},
+            'sticker': {'sticker_id', 'emoji', 'message_id', 'topic_id', 'schedule_date'},
+            'poll_vote': {'message_id', 'option_ids'},
+        }
         if operation not in allowed or not isinstance(details, dict) or set(details) - allowed[operation]:
             raise TelegramError('INVALID_INPUT', 'Unsupported action fields.')
         exact_id(chat_id, chat=True)
-        if operation != 'poll':
+        if operation not in {'poll', 'sticker'}:
             exact_id(details.get('message_id'))
+        elif operation == 'sticker' and details.get('message_id') is not None:
+            exact_id(details['message_id'])
         if operation == 'forward':
             exact_id(details.get('source_chat_id'), chat=True)
         if details.get('topic_id') is not None:
             exact_id(details['topic_id'])
             if int(details['topic_id']) > 2147483647:
                 raise TelegramError('INVALID_INPUT', 'Forum topic ID is out of range.')
+        if details.get('schedule_date') is not None:
+            details = {**details, 'schedule_date': parse_schedule_date(details['schedule_date'])}
         if operation == 'reaction' and ('emoji' not in details or (details['emoji'] is not None and
                 (not isinstance(details['emoji'], str) or not details['emoji'].strip()
                  or len(details['emoji'].encode('utf-16-le')) // 2 > 16))):
@@ -131,10 +203,30 @@ class NavigationService:
             if type(details.get('is_anonymous', True)) is not bool:
                 raise TelegramError('INVALID_INPUT', 'is_anonymous must be boolean.')
             details = {**details, 'is_anonymous': details.get('is_anonymous', True)}
+        if operation == 'sticker':
+            sticker_id = details.get('sticker_id')
+            if not isinstance(sticker_id, str) or not sticker_id.strip() or len(sticker_id) > 256:
+                raise TelegramError('INVALID_INPUT', 'Provide a valid sticker_id.')
+            emoji = details.get('emoji', '')
+            if not isinstance(emoji, str) or len(emoji.encode('utf-16-le')) // 2 > 16:
+                raise TelegramError('INVALID_INPUT', 'Invalid sticker emoji.')
+            details = {**details, 'emoji': emoji}
+        if operation == 'poll_vote':
+            option_ids = details.get('option_ids')
+            if (not isinstance(option_ids, list) or len(option_ids) > 10
+                    or any(type(item) is not int or not 0 <= item <= 9 for item in option_ids)
+                    or len(set(option_ids)) != len(option_ids)):
+                raise TelegramError('INVALID_INPUT', 'option_ids must be unique integers in 0..9.')
         profile = self.profile(profile_id)
+        if details.get('schedule_date') is not None and profile.mode == 'bot':
+            raise TelegramError('UNSUPPORTED_BY_MODE', 'Scheduled messages require a personal TDLib profile.')
+        if operation == 'poll_vote' and profile.mode == 'bot':
+            raise TelegramError('UNSUPPORTED_BY_MODE', 'Bots cannot vote in polls.')
         self.require_action_permissions(profile, chat_id, operation, details)
         if operation == 'forward':
             await self.message(profile_id, details['source_chat_id'], details['message_id'])
+        if operation == 'poll_vote':
+            await self.message(profile_id, chat_id, details['message_id'])
         chat = await self.adapter(profile_id).chat(chat_id)
         return self.store.preview({'profile_id': profile_id, 'mode': profile.mode, 'chat_id': chat_id,
             'chat_title': chat.title, 'operation': operation, **details}, self.config.preview_ttl)
@@ -146,11 +238,21 @@ class NavigationService:
         adapter = self.adapter(profile.id)
         receipt = {'profile_id': profile.id, 'mode': profile.mode, 'chat_id': chat_id, 'operation': operation}
         if operation == 'forward':
-            message = await adapter.forward(chat_id, payload['source_chat_id'], payload['message_id'], payload.get('topic_id'))
+            kwargs = {'schedule_date': payload['schedule_date']} if payload.get('schedule_date') is not None else {}
+            message = await adapter.forward(chat_id, payload['source_chat_id'], payload['message_id'],
+                                            payload.get('topic_id'), **kwargs)
             receipt.update(source_chat_id=payload['source_chat_id'], message_id=message.message_id, delivery=message.delivery)
         elif operation == 'poll':
             message = await adapter.poll(chat_id, payload['question'], payload['options'], payload['is_anonymous'], payload.get('topic_id'))
             receipt.update(message_id=message.message_id, delivery=message.delivery)
+        elif operation == 'sticker':
+            kwargs = {'schedule_date': payload['schedule_date']} if payload.get('schedule_date') is not None else {}
+            message = await adapter.send_sticker(chat_id, payload['sticker_id'], payload.get('emoji', ''),
+                                                 payload.get('message_id'), payload.get('topic_id'), **kwargs)
+            receipt.update(message_id=message.message_id, delivery=message.delivery)
+        elif operation == 'poll_vote':
+            result = await adapter.vote_poll(chat_id, payload['message_id'], payload['option_ids'])
+            receipt.update(message_id=payload['message_id'], poll_voted=result.get('poll_voted', True))
         elif operation == 'reaction':
             await adapter.reaction(chat_id, payload['message_id'], payload['emoji'])
             receipt.update(message_id=payload['message_id'], reaction_updated=True)
