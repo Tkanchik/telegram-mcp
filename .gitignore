@@ -8,7 +8,9 @@ dist/
 .state/
 config.local.toml
 config.local.toml.*
-graphify-out/cache/
+graphify-out/
+docs/
+tests/
 *.session
 *.sqlite*
 .superpowers/
