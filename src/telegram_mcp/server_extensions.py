@@ -182,7 +182,7 @@ def register_extensions(server, service, invoke, read, preview, write):
 
     @server.tool(annotations=read)
     async def telegram_style_profile(params: StyleProfileInput) -> dict[str, Any]:
-        """Analyze the user's real sending habits in an allowed chat (bursts, message length, short openers, casing, punctuation, stickers) without marking read. Excludes sent_by_mcp replies by default."""
+        """Analyze the user's real sending habits in an allowed chat (bursts, message length, short openers, casing, punctuation, informal/profanity register, stickers) without marking read. Excludes sent_by_mcp replies by default."""
         return await invoke(service.style_profile, params.profile_id, params.chat_id,
                             params.limit, params.burst_gap_seconds, params.include_mcp_messages)
 
