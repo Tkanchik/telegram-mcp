@@ -31,6 +31,10 @@ _PROFANITY_RE = re.compile(
     r")\b",
     re.IGNORECASE | re.UNICODE,
 )
+_POLITENESS_RE = re.compile(
+    r"\b(?:спасибо|спс|пожалуйста|пж|извини(?:те)?|прости(?:те)?|благодарю|здравствуйте|добрый\s+(?:день|вечер|утро))\b",
+    re.IGNORECASE | re.UNICODE,
+)
 _STICKER_TYPES = {"sticker", "messagesticker"}
 _VOICE_TYPES = {"voice", "voicenote", "video_note", "videonote", "messagevoicenote", "messagevideonote"}
 
@@ -92,6 +96,7 @@ def _build_guidance(
     paren_smile_ratio: float,
     sticker_ratio: float,
     profanity_ratio: float,
+    politeness_ratio: float,
 ) -> list[str]:
     if not sufficient_data:
         return ["Not enough human outgoing messages in this chat yet; rely on visible history cautiously."]
@@ -154,6 +159,11 @@ def _build_guidance(
         )
     elif profanity_ratio == 0.0:
         hints.append("Avoids profanity in this chat; keep wording clean.")
+    if politeness_ratio <= 0.05:
+        hints.append(
+            f"Rarely uses formal politeness markers like 'спасибо'/'пожалуйста' ({round(politeness_ratio * 100)}%); "
+            "avoid out-of-character polite sign-offs or calling the peer by formal name unless seen in history."
+        )
     if question_ratio <= 0.15:
         hints.append(f"Asks questions sparingly ({round(question_ratio * 100)}% of text messages contain '?').")
     return hints
@@ -236,6 +246,7 @@ def analyze_sending_style(
                 "parenthesis_smile_ratio": 0.0,
                 "emoji_message_ratio": 0.0,
                 "profanity_ratio": 0.0,
+                "politeness_ratio": 0.0,
                 "reply_usage_ratio": 0.0,
             },
             "media_mix": {
@@ -301,6 +312,7 @@ def analyze_sending_style(
     paren_smile_count = 0
     emoji_count = 0
     profanity_count = 0
+    politeness_count = 0
 
     for text in non_empty_texts:
         words = _WORD_RE.findall(text)
@@ -332,6 +344,8 @@ def analyze_sending_style(
             emoji_count += 1
         if _PROFANITY_RE.search(text):
             profanity_count += 1
+        if _POLITENESS_RE.search(text):
+            politeness_count += 1
 
     reply_count = sum(1 for m in user_messages if m.get("reply_to_message_id"))
     sticker_count = sum(1 for m in user_messages if str(m.get("content_type") or "").lower() in _STICKER_TYPES)
@@ -348,6 +362,7 @@ def analyze_sending_style(
     emoji_ratio = emoji_count / n_text if n_text else 0.0
     paren_smile_ratio = paren_smile_count / n_text if n_text else 0.0
     profanity_ratio = profanity_count / n_text if n_text else 0.0
+    politeness_ratio = politeness_count / n_text if n_text else 0.0
     sticker_ratio = sticker_count / total_user
     sufficient = total_user >= 5
 
@@ -384,6 +399,7 @@ def analyze_sending_style(
         paren_smile_ratio=paren_smile_ratio,
         sticker_ratio=sticker_ratio,
         profanity_ratio=profanity_ratio,
+        politeness_ratio=politeness_ratio,
     )
 
     return {
@@ -419,6 +435,7 @@ def analyze_sending_style(
             "parenthesis_smile_ratio": _round(paren_smile_ratio),
             "emoji_message_ratio": _round(emoji_ratio),
             "profanity_ratio": _round(profanity_ratio),
+            "politeness_ratio": _round(politeness_ratio),
             "reply_usage_ratio": _round(reply_count / total_user),
         },
         "media_mix": {
